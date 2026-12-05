@@ -50,6 +50,10 @@ public:
         const std::array<PlayerState, PLAYER_COUNT>& players,
         const HuTileClaim& hu_tile_claim
     );
+
+    static SettlementSnapshot build_for_exhaustive_draw(
+        const std::array<PlayerState, PLAYER_COUNT>& players
+    );
 };
 
 } // namespace GYMJ

@@ -36,6 +36,11 @@ public:
         const std::array<PlayerState, PLAYER_COUNT>& players,
         const std::array<bool, PLAYER_COUNT>& is_jiao
     );
+
+    static BeanResult calculate_exhaustive_draw(
+        const std::array<PlayerState, PLAYER_COUNT>& players,
+        const std::array<bool, PLAYER_COUNT>& is_jiao
+    );
 };
 
 } // namespace GYMJ

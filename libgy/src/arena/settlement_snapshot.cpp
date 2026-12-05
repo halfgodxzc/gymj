@@ -202,4 +202,19 @@ SettlementSnapshot SettlementSnapshotBuilder::build(
     return snapshot;
 }
 
+SettlementSnapshot SettlementSnapshotBuilder::build_for_exhaustive_draw(
+    const std::array<PlayerState, PLAYER_COUNT>& players
+) {
+    SettlementSnapshot snapshot;
+    for (std::size_t player_id = 0; player_id < PLAYER_COUNT; ++player_id) {
+        if (players[player_id].player_id != player_id) {
+            throw std::invalid_argument(
+                "player state order does not match player id"
+            );
+        }
+        snapshot.players[player_id] = make_player_state(players[player_id]);
+    }
+    return snapshot;
+}
+
 } // namespace GYMJ

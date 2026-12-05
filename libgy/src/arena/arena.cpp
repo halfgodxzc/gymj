@@ -858,13 +858,44 @@ void Arena::finish_exhaustive_draw() {
         players_,
         ready_states_
     );
+    std::array<bool, PLAYER_COUNT> is_jiao{};
+    for (const auto& cha_jiao : cha_jiao_settlements) {
+        is_jiao[cha_jiao.player_id] = true;
+    }
+
+    settlement_snapshot_ =
+        SettlementSnapshotBuilder::build_for_exhaustive_draw(players_);
+    ChickenContext context = build_chicken_context();
+    context.indicator = std::nullopt;
+    context.is_jiao = is_jiao;
+    chicken_result_ = ChickenResolver::resolve(
+        *settlement_snapshot_,
+        context
+    );
+    // Exhaustive draw only penalizes non-jiao players' public chickens;
+    // jiao players do not collect positive chickens of their own.
+    for (uint8_t player_id = 0; player_id < PLAYER_COUNT; ++player_id) {
+        auto& player_chicken = chicken_result_->players[player_id];
+        if (player_chicken.is_jiao) {
+            player_chicken.items.clear();
+            player_chicken.total_tile_count = 0;
+            player_chicken.raw_total_points = 0;
+            player_chicken.total_points = 0;
+        }
+    }
+
+    const BeanResult beans = BeanScoring::calculate_exhaustive_draw(
+        players_,
+        is_jiao
+    );
     round_settlement_ = RoundSettlementCalculator::calculate(
         result_,
         {},
         cha_jiao_settlements,
-        std::nullopt,
-        BeanResult{}
+        chicken_result_,
+        beans
     );
+    attribute_chicken_settlement(*round_settlement_, history_, discard_history_);
     phase_ = RoundPhase::Finished;
     log_round_end();
 }

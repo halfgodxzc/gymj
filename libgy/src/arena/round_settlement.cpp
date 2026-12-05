@@ -145,11 +145,13 @@ void settle_hu(
 
 void settle_chickens(
     ScoreLedger& ledger,
-    const ChickenResult& chicken
+    const ChickenResult& chicken,
+    bool exhaustive_draw
 ) {
     for (uint8_t owner = 0; owner < PLAYER_COUNT; ++owner) {
         const auto& owner_result = chicken.player(owner);
         if (owner_result.total_points > 0) {
+            if (exhaustive_draw) continue;
             for (uint8_t payer = 0; payer < PLAYER_COUNT; ++payer) {
                 if (payer == owner) continue;
                 ledger.transfer(
@@ -185,6 +187,26 @@ void settle_chickens(
     for (const auto& responsibility : chicken.responsibility_chickens) {
         const auto& source = chicken.player(responsibility.source_player);
         const auto& owner = chicken.player(responsibility.owner_player);
+        if (exhaustive_draw) {
+            if (owner.is_jiao && !source.is_jiao) {
+                ledger.transfer(
+                    ScoreCategory::ResponsibilityChicken,
+                    responsibility.source_player,
+                    responsibility.owner_player,
+                    responsibility.points,
+                    responsibility.tile
+                );
+            } else if (!owner.is_jiao && source.is_jiao) {
+                ledger.transfer(
+                    ScoreCategory::ResponsibilityChicken,
+                    responsibility.owner_player,
+                    responsibility.source_player,
+                    responsibility.points,
+                    responsibility.tile
+                );
+            }
+            continue;
+        }
         if (owner.is_jiao) {
             ledger.transfer(
                 ScoreCategory::ResponsibilityChicken,
@@ -277,16 +299,20 @@ RoundSettlementResult RoundSettlementCalculator::calculate(
         cha_jiao_settlements
     );
     if (round_result.reason == RoundEndReason::ExhaustiveDraw &&
-        chicken.has_value()) {
+        chicken.has_value() &&
+        (chicken->indicator.has_value() || chicken->flipped_chicken.has_value())) {
         throw std::invalid_argument(
             "exhaustive draw does not reveal a chicken indicator"
         );
     }
-    if (round_result.reason == RoundEndReason::ExhaustiveDraw &&
-        (!beans.items.empty() || !beans.ledger.transfers().empty())) {
-        throw std::invalid_argument(
-            "exhaustive draw does not settle beans"
-        );
+    if (round_result.reason == RoundEndReason::ExhaustiveDraw) {
+        for (const auto& item : beans.items) {
+            if (item.owner_is_jiao) {
+                throw std::invalid_argument(
+                    "exhaustive draw only settles penalty beans for non-jiao players"
+                );
+            }
+        }
     }
 
     RoundSettlementResult result;
@@ -295,12 +321,14 @@ RoundSettlementResult RoundSettlementCalculator::calculate(
     result.chicken = chicken;
     result.beans = beans;
 
+    const bool is_exhaustive =
+        round_result.reason == RoundEndReason::ExhaustiveDraw;
     settle_hu(result.ledger, round_result, hu_settlements);
-    if (round_result.reason == RoundEndReason::ExhaustiveDraw) {
+    if (is_exhaustive) {
         settle_cha_jiao(result.ledger, cha_jiao_settlements);
     }
     if (chicken.has_value()) {
-        settle_chickens(result.ledger, *chicken);
+        settle_chickens(result.ledger, *chicken, is_exhaustive);
     }
     result.ledger.append(beans.ledger);
 

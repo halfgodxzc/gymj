@@ -336,6 +336,66 @@ void test_responsibility_chicken_reverses_when_only_source_has_jiao() {
     assert(transfer.to == 0);
 }
 
+void test_exhaustive_draw_penalizes_non_jiao_chickens_and_beans_only() {
+    using namespace GYMJ;
+
+    RoundResult round;
+    round.reason = RoundEndReason::ExhaustiveDraw;
+
+    ChaJiaoSettlement p0;
+    p0.player_id = 0;
+    p0.best_wait = Tile{4};
+    p0.score = GuiyangScoring::calculate(HuFeatures{}); // 5 pts
+
+    ChaJiaoSettlement p1;
+    p1.player_id = 1;
+    p1.best_wait = Tile{5};
+    p1.score = GuiyangScoring::calculate(HuFeatures{}); // 5 pts
+
+    // P0, P1 are jiao; P2, P3 are not jiao.
+    // P0 has positive chicken (+4) -> must NOT collect on exhaustive draw.
+    // P2 (not jiao) has public chicken (-7: chongfeng 1s -5 + 8p -2) -> pays 7 to P0 and 7 to P1 (-14).
+    // Responsibility chickens:
+    // - source=P0 (jiao), owner=P1 (jiao) -> both jiao => 0 transfer on exhaustive draw!
+    // - source=P0 (jiao), owner=P2 (not jiao) -> P2 pays 5 to P0!
+    // - source=P3 (not jiao), owner=P1 (jiao) -> P3 pays 5 to P1!
+    auto chicken = make_chicken_result();
+    chicken.players[0].is_jiao = true;
+    chicken.players[0].total_points = 4;
+    chicken.players[1].is_jiao = true;
+    chicken.players[2].total_points = -7;
+    chicken.responsibility_chickens.push_back({0, 1, Tile{16}, false, 5});
+    chicken.responsibility_chickens.push_back({0, 2, Tile{18}, false, 5});
+    chicken.responsibility_chickens.push_back({3, 1, Tile{18}, false, 5});
+
+    // Beans: P2 (not jiao) has AnKan (pays 5 to P0, 5 to P1) and Daiminkan from P0 (pays 5 to P0)
+    std::array<PlayerState, PLAYER_COUNT> players{
+        PlayerState(0), PlayerState(1), PlayerState(2), PlayerState(3),
+    };
+    players[0].melds[0].push_back({MeldType::AnKan, Tile{1}, 0}); // jiao -> ignored
+    players[2].melds[0].push_back({MeldType::AnKan, Tile{2}, 2});
+    players[2].melds[0].push_back({MeldType::Daiminkan, Tile{3}, 0});
+    const auto beans = BeanScoring::calculate_exhaustive_draw(
+        players,
+        {true, true, false, false}
+    );
+
+    const auto result = RoundSettlementCalculator::calculate(
+        round,
+        {},
+        {p0, p1},
+        chicken,
+        beans
+    );
+    // ChaJiao: P0 +10, P1 +10, P2 -10, P3 -10
+    // Chicken: P0 +7, P1 +7, P2 -14, P3 0
+    // Resp:    P0 +5, P1 +5, P2 -5,  P3 -5
+    // Beans:   P0 +10, P1 +5, P2 -15, P3 0
+    // Total:   P0 +32, P1 +27, P2 -44, P3 -15
+    assert((result.ledger.score_deltas() ==
+            std::array<int, PLAYER_COUNT>{32, 27, -44, -15}));
+}
+
 } // namespace
 
 int main() {
@@ -344,6 +404,7 @@ int main() {
     test_multi_ron_charges_the_source_for_each_hu_score();
     test_no_jiao_public_chicken_only_pays_jiao_players();
     test_exhaustive_draw_charges_only_non_jiao_players();
+    test_exhaustive_draw_penalizes_non_jiao_chickens_and_beans_only();
     test_cha_jiao_uses_highest_scoring_wait();
     test_cha_jiao_rejects_impossible_fifth_copy_wait();
     test_cha_jiao_rejects_invalid_concealed_tile_count();
