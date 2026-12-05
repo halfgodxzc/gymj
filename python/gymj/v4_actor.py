@@ -35,8 +35,10 @@ from .v4_features import (
 V4_BASE_ACTOR_ARCHITECTURE_VERSION = 1
 V4_KAN_ADAPTER_ARCHITECTURE_VERSION = 2
 V4_DISCARD_ADAPTER_ARCHITECTURE_VERSION = 3
+V4_CHONGFENG_ADAPTER_ARCHITECTURE_VERSION = 4
 V4_ACTOR_ARCHITECTURE_VERSION = V4_KAN_ADAPTER_ARCHITECTURE_VERSION
 DISCARD_ADAPTER_FEATURE_DIM = 28
+CHONGFENG_ADAPTER_FEATURE_DIM = 20
 
 
 @dataclass(frozen=True)
@@ -69,6 +71,8 @@ class V4ActorConfig:
     discard_adapter_enabled: bool = False
     discard_adapter_hidden_dim: int = 64
     discard_adapter_context_dim: int = 0
+    chongfeng_adapter_enabled: bool = False
+    chongfeng_adapter_hidden_dim: int = 48
     dropout: float = 0.1
 
 
@@ -752,7 +756,190 @@ class DiscardRelativeAdapter(nn.Module):
         return delta, active
 
 
+def compute_chongfeng_relative_features(
+    batch: V4TensorBatch,
+    cur_logits: torch.Tensor,
+    base_valid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute 20 explicit features for Chongfeng-eligible fixed chickens (8p=16, 1s=18).
+
+    Returns:
+        features: (B, 2, 20) float32 tensor for slots [0 -> 8p(16), 1 -> 1s(18)].
+        active:   (B, 2) bool tensor indicating Chongfeng-eligible discard choices with a non-CF alternative.
+    """
+    device = cur_logits.device
+    dtype = cur_logits.dtype
+    batch_size = cur_logits.shape[0]
+    cf_tiles = torch.tensor((16, 18), device=device, dtype=torch.long)
+
+    legal_hu = batch.action_legal & (
+        (batch.action_type == V4_TSUMO_TYPE)
+        | (batch.action_type == V4_RON_TYPE)
+    )
+    has_hu = legal_hu.any(dim=1, keepdim=True)  # (B, 1)
+
+    legal_d = (
+        base_valid[:, :TILE_TYPE_COUNT]
+        & (batch.action_type[:, :TILE_TYPE_COUNT] == V4_DISCARD_TYPE)
+    )  # (B, 27)
+
+    # Opening discard flag: V4_PROGRESS_NAMES[5] == "self_has_discarded"
+    is_opening = (batch.progress[:, 5:6].to(dtype=dtype) < 0.5)  # (B, 1)
+
+    player_tiles = batch.player_tiles.to(dtype=dtype)  # (B, 4, 27, 4)
+    ever_discarded = (player_tiles[:, :, :, 0] + player_tiles[:, :, :, 1]).sum(dim=1)  # (B, 27)
+    cf_ever = ever_discarded[:, cf_tiles]  # (B, 2)
+    is_global_first = cf_ever < 0.01  # (B, 2)
+    is_opening_follow = (~is_global_first) & is_opening  # (B, 2)
+
+    cf_legal = legal_d[:, cf_tiles]  # (B, 2)
+    cf_eligible = cf_legal & (~has_hu) & (is_global_first | is_opening_follow)  # (B, 2)
+
+    # Non-Chongfeng legal discards
+    is_cf_slot_mask = torch.zeros((batch_size, TILE_TYPE_COUNT), device=device, dtype=torch.bool)
+    is_cf_slot_mask[:, 16] = cf_eligible[:, 0]
+    is_cf_slot_mask[:, 18] = cf_eligible[:, 1]
+    non_cf_legal = legal_d & (~is_cf_slot_mask)
+    has_non_cf = non_cf_legal.any(dim=1, keepdim=True)  # (B, 1)
+
+    active = cf_eligible & has_non_cf  # (B, 2)
+    if not active.any():
+        return (
+            torch.zeros((batch_size, 2, CHONGFENG_ADAPTER_FEATURE_DIM), device=device, dtype=dtype),
+            active,
+        )
+
+    # Best non-CF legal discard index & logit
+    disc_logits = cur_logits[:, :TILE_TYPE_COUNT].detach()
+    safe_non_cf_logits = torch.where(
+        non_cf_legal & torch.isfinite(disc_logits),
+        disc_logits,
+        torch.full((batch_size, TILE_TYPE_COUNT), -1.0e9, device=device, dtype=dtype),
+    )
+    keep_logit, keep_idx = safe_non_cf_logits.max(dim=1)  # (B,), (B,)
+    keep_logit = torch.where(has_non_cf.squeeze(1), keep_logit, torch.zeros_like(keep_logit))
+
+    # Post-discard shanten, effective draws, and big-route progress for all 27 discards
+    summary = batch.discard_post_hand_summary.to(dtype=dtype)  # (B, 27, 33)
+    tiles = batch.discard_post_hand_tiles.to(dtype=dtype)      # (B, 27, 27, 21)
+
+    route_prog = summary[:, :, 1:4]
+    best_prog = route_prog.amax(dim=-1)  # (B, 27)
+    shanten = torch.round(8.0 - 9.0 * best_prog)
+    min_sh_all = shanten.masked_fill(~legal_d, 99.0).amin(dim=1, keepdim=True)  # (B, 1)
+    min_sh_all = torch.where(legal_d.any(dim=1, keepdim=True), min_sh_all, torch.full_like(min_sh_all, 8.0))
+
+    route_is_best = route_prog >= (best_prog.unsqueeze(-1) - 1e-4)
+    eff_copies = (
+        (tiles[:, :, :, 3:6] * route_is_best.unsqueeze(2).to(dtype))
+        .amax(dim=-1)
+        .sum(dim=-1)
+        * 4.0
+    ).clamp_min(0.0)  # (B, 27)
+
+    big_routes = torch.stack(
+        (
+            summary[:, :, 2],
+            summary[:, :, 3],
+            summary[:, :, 10],
+            summary[:, :, 16],
+            summary[:, :, 22],
+        ),
+        dim=-1,
+    ).amax(dim=-1)  # (B, 27)
+
+    row_arange = torch.arange(batch_size, device=device)
+    keep_sh = shanten[row_arange, keep_idx].unsqueeze(1)        # (B, 1)
+    keep_eff = eff_copies[row_arange, keep_idx].unsqueeze(1)    # (B, 1)
+    keep_big = big_routes[row_arange, keep_idx].unsqueeze(1)    # (B, 1)
+
+    cf_sh = shanten[:, cf_tiles]        # (B, 2)
+    cf_eff = eff_copies[:, cf_tiles]    # (B, 2)
+    cf_big = big_routes[:, cf_tiles]    # (B, 2)
+
+    # Hand copies & visible counts for [8p, 1s]
+    cf_copies = torch.round(batch.hand_tiles[:, cf_tiles, 0].to(dtype=dtype) * 4.0)  # (B, 2)
+    cf_visible = batch.hand_tiles[:, cf_tiles, 1].to(dtype=dtype)                    # (B, 2)
+
+    # Context scalars expanded to (B, 2)
+    wall_rem = batch.context[:, 0:1].to(dtype=dtype).expand(-1, 2)
+    self_discards = batch.player_summary[:, 0, 7:8].to(dtype=dtype).expand(-1, 2)
+    min_sh_2 = min_sh_all.expand(-1, 2)
+
+    cf_logits = torch.where(
+        active & torch.isfinite(disc_logits[:, cf_tiles]),
+        disc_logits[:, cf_tiles],
+        torch.zeros((batch_size, 2), device=device, dtype=dtype),
+    )
+    margin = ((cf_logits - keep_logit.unsqueeze(1)) / 4.0).clamp(min=-3.0, max=3.0)
+
+    is_1s = torch.tensor((0.0, 1.0), device=device, dtype=dtype).view(1, 2).expand(batch_size, -1)
+    feats = torch.stack(
+        (
+            is_1s,
+            is_global_first.to(dtype),
+            is_opening_follow.to(dtype),
+            (cf_copies == 1.0).to(dtype),
+            (cf_copies == 2.0).to(dtype),
+            (cf_copies >= 3.0).to(dtype),
+            ((8.0 - min_sh_2) / 9.0).clamp(min=0.0, max=1.0),
+            (min_sh_2 == 0.0).to(dtype),
+            (min_sh_2 == 1.0).to(dtype),
+            (min_sh_2 == 2.0).to(dtype),
+            (min_sh_2 >= 3.0).to(dtype),
+            ((cf_sh - keep_sh) / 2.0).clamp(min=-1.0, max=2.0),
+            (cf_sh <= keep_sh).to(dtype),
+            (cf_eff / 24.0).clamp(max=2.0),
+            ((cf_eff - keep_eff) / 12.0).clamp(min=-2.0, max=2.0),
+            (cf_big - keep_big).clamp(min=-1.0, max=1.0),
+            cf_visible,
+            wall_rem,
+            self_discards,
+            margin,
+        ),
+        dim=-1,
+    )
+    feats = feats * active.unsqueeze(-1).to(dtype)
+    return feats, active
+
+
+class ChongfengRelativeAdapter(nn.Module):
+    """Zero-initialized residual adapter on Chongfeng-eligible fixed chicken (8p/1s) logits."""
+
+    def __init__(self, config: V4ActorConfig):
+        super().__init__()
+        hidden = int(config.chongfeng_adapter_hidden_dim)
+        if hidden < 4:
+            raise ValueError("chongfeng adapter hidden dimension must be at least 4")
+        self.network = nn.Sequential(
+            nn.Linear(CHONGFENG_ADAPTER_FEATURE_DIM, hidden),
+            nn.GELU(),
+            nn.Dropout(config.dropout),
+            nn.Linear(hidden, hidden // 2),
+            nn.GELU(),
+            nn.Linear(hidden // 2, 1),
+        )
+        nn.init.zeros_(self.network[-1].weight)
+        nn.init.zeros_(self.network[-1].bias)
+
+    def forward_from_features(self, explicit_features: torch.Tensor) -> torch.Tensor:
+        return self.network(explicit_features).squeeze(-1)
+
+    def forward(
+        self,
+        batch: V4TensorBatch,
+        cur_logits: torch.Tensor,
+        base_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        explicit, active = compute_chongfeng_relative_features(batch, cur_logits, base_valid)
+        if not active.any():
+            return torch.zeros((cur_logits.shape[0], 2), device=cur_logits.device, dtype=cur_logits.dtype), active
+        return self.forward_from_features(explicit), active
+
+
 def v4_actor_architecture_version(config: V4ActorConfig) -> int:
+    if config.chongfeng_adapter_enabled:
+        return V4_CHONGFENG_ADAPTER_ARCHITECTURE_VERSION
     if config.discard_adapter_enabled:
         return V4_DISCARD_ADAPTER_ARCHITECTURE_VERSION
     return (
@@ -980,6 +1167,11 @@ class V4Actor(V4PublicStateEncoder):
             if config.discard_adapter_enabled
             else None
         )
+        self.chongfeng_adapter = (
+            ChongfengRelativeAdapter(config)
+            if config.chongfeng_adapter_enabled
+            else None
+        )
 
     @staticmethod
     def _gather_player_tokens(
@@ -1105,6 +1297,25 @@ class V4Actor(V4PublicStateEncoder):
                     torch.zeros_like(disc_delta),
                 )
                 logits = logits + padded_delta
+        if self.chongfeng_adapter is not None:
+            cf_delta, cf_active = self.chongfeng_adapter(
+                batch,
+                logits,
+                base_valid,
+            )
+            if cf_active.any():
+                padded_cf = torch.zeros_like(logits)
+                padded_cf[:, 16] = torch.where(
+                    cf_active[:, 0],
+                    cf_delta[:, 0],
+                    torch.zeros_like(cf_delta[:, 0]),
+                )
+                padded_cf[:, 18] = torch.where(
+                    cf_active[:, 1],
+                    cf_delta[:, 1],
+                    torch.zeros_like(cf_delta[:, 1]),
+                )
+                logits = logits + padded_cf
         if self.kan_adapter is None:
             return logits
         if batch.kan_adapter_features is None:
@@ -1147,7 +1358,11 @@ class V4Actor(V4PublicStateEncoder):
 
     def base_parameters(self):
         for name, parameter in self.named_parameters():
-            if not name.startswith("kan_adapter.") and not name.startswith("discard_adapter."):
+            if (
+                not name.startswith("kan_adapter.")
+                and not name.startswith("discard_adapter.")
+                and not name.startswith("chongfeng_adapter.")
+            ):
                 yield parameter
 
     def kan_adapter_parameters(self):
@@ -1157,6 +1372,10 @@ class V4Actor(V4PublicStateEncoder):
     def discard_adapter_parameters(self):
         if self.discard_adapter is not None:
             yield from self.discard_adapter.parameters()
+
+    def chongfeng_adapter_parameters(self):
+        if self.chongfeng_adapter is not None:
+            yield from self.chongfeng_adapter.parameters()
 
     def set_base_trainable(self, trainable: bool) -> None:
         for parameter in self.base_parameters():
@@ -1210,6 +1429,33 @@ def upgrade_v4_actor_with_discard_adapter(
         discard_adapter_enabled=True,
         discard_adapter_hidden_dim=hidden_dim,
         discard_adapter_context_dim=context_dim,
+    )
+    reference = next(actor.parameters())
+    upgraded = V4Actor(config).to(
+        device=reference.device,
+        dtype=reference.dtype,
+    )
+    upgraded_state = upgraded.state_dict()
+    for name, value in actor.state_dict().items():
+        if name not in upgraded_state or upgraded_state[name].shape != value.shape:
+            raise ValueError(f"cannot preserve V4 actor parameter {name}")
+        upgraded_state[name] = value.detach().clone()
+    upgraded.load_state_dict(upgraded_state, strict=True)
+    upgraded.train(actor.training)
+    return upgraded
+
+
+def upgrade_v4_actor_with_chongfeng_adapter(
+    actor: V4Actor,
+    *,
+    hidden_dim: int = 48,
+) -> V4Actor:
+    if actor.config.chongfeng_adapter_enabled:
+        raise ValueError("V4 actor already has a chongfeng adapter")
+    config = replace(
+        actor.config,
+        chongfeng_adapter_enabled=True,
+        chongfeng_adapter_hidden_dim=hidden_dim,
     )
     reference = next(actor.parameters())
     upgraded = V4Actor(config).to(
