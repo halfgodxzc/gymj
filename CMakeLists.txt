@@ -227,7 +227,7 @@ if(GYMJ_BUILD_PYTHON)
     find_package(Python COMPONENTS Interpreter Development.Module REQUIRED)
     find_package(pybind11 CONFIG REQUIRED)
 
-    pybind11_add_module(_gymj
+    pybind11_add_module(_gymj NO_EXTRAS
         libgy/src/python/bindings_module.cpp
         libgy/src/python/bindings_algo.cpp
         libgy/src/python/bindings_enums_chicken.cpp
@@ -242,7 +242,7 @@ if(GYMJ_BUILD_PYTHON)
     target_link_libraries(_gymj PRIVATE gymj_libgy)
 
     if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        target_compile_options(_gymj PRIVATE -O0)
+        target_compile_options(_gymj PRIVATE -O0 -fno-lto --param=ggc-min-expand=10 --param=ggc-min-heapsize=32768)
     endif()
 
     set_target_properties(_gymj PROPERTIES

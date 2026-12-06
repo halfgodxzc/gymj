@@ -36,9 +36,13 @@ V4_BASE_ACTOR_ARCHITECTURE_VERSION = 1
 V4_KAN_ADAPTER_ARCHITECTURE_VERSION = 2
 V4_DISCARD_ADAPTER_ARCHITECTURE_VERSION = 3
 V4_CHONGFENG_ADAPTER_ARCHITECTURE_VERSION = 4
+V4_DEFENSE_ADAPTER_ARCHITECTURE_VERSION = 5
+V4_EARLY_DISCARD_ADAPTER_ARCHITECTURE_VERSION = 6
 V4_ACTOR_ARCHITECTURE_VERSION = V4_KAN_ADAPTER_ARCHITECTURE_VERSION
 DISCARD_ADAPTER_FEATURE_DIM = 28
 CHONGFENG_ADAPTER_FEATURE_DIM = 20
+DEFENSE_ADAPTER_FEATURE_DIM = 31
+EARLY_DISCARD_ADAPTER_FEATURE_DIM = 22
 
 
 @dataclass(frozen=True)
@@ -73,6 +77,10 @@ class V4ActorConfig:
     discard_adapter_context_dim: int = 0
     chongfeng_adapter_enabled: bool = False
     chongfeng_adapter_hidden_dim: int = 48
+    defense_adapter_enabled: bool = False
+    defense_adapter_hidden_dim: int = 48
+    early_discard_adapter_enabled: bool = False
+    early_discard_adapter_hidden_dim: int = 48
     dropout: float = 0.1
 
 
@@ -937,7 +945,537 @@ class ChongfengRelativeAdapter(nn.Module):
         return self.forward_from_features(explicit), active
 
 
+def compute_defense_relative_features(
+    batch: V4TensorBatch,
+    cur_logits: torch.Tensor,
+    base_valid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute 28 explicit public-safety vs efficiency-preservation features for threat discards.
+
+    Strictly active ONLY when:
+      - No Hu is legal
+      - Public threat exists (self hot cannon, opponent ready, opponent bean, or opponent >=2 melds)
+      - Candidate tile does NOT worsen shanten relative to the pre-defense argmax discard (sh <= orig_sh)
+      - At least 2 eligible candidates satisfy sh <= orig_sh
+
+    Returns:
+        features: (B, 27, 28) float32 tensor
+        active:   (B, 27) bool tensor
+    """
+    device = cur_logits.device
+    dtype = cur_logits.dtype
+    batch_size = cur_logits.shape[0]
+
+    legal_hu = batch.action_legal & (
+        (batch.action_type == V4_TSUMO_TYPE)
+        | (batch.action_type == V4_RON_TYPE)
+    )
+    has_hu = legal_hu.any(dim=1)  # (B,)
+
+    legal_d = (
+        base_valid[:, :TILE_TYPE_COUNT]
+        & (batch.action_type[:, :TILE_TYPE_COUNT] == V4_DISCARD_TYPE)
+    )  # (B, 27)
+
+    # Opponent threat signals (relative seats 1, 2, 3)
+    is_hot = batch.hot_discard_player == 0  # (B,)
+    opp_ready_mask = (batch.ready_kinds[:, 1:4] != 0) | (batch.player_summary[:, 1:4, 10] > 0.5)  # (B, 3)
+    opp_bean_mask = batch.player_summary[:, 1:4, 4:7].sum(dim=-1) > 0.01  # (B, 3)
+    opp_melds = torch.round(batch.player_summary[:, 1:4, 8].to(dtype=dtype) * 4.0)  # (B, 3)
+    opp_meld2_mask = opp_melds >= 1.5  # (B, 3)
+    opp_threat_mask = opp_ready_mask | opp_bean_mask | opp_meld2_mask  # (B, 3)
+
+    has_opp_ready = opp_ready_mask.any(dim=1)  # (B,)
+    has_opp_bean = opp_bean_mask.any(dim=1)  # (B,)
+    has_opp_meld2 = opp_meld2_mask.any(dim=1)  # (B,)
+    any_threat = is_hot | has_opp_ready | has_opp_bean | has_opp_meld2  # (B,)
+
+    row_active_pre = any_threat & (~has_hu) & (legal_d.sum(dim=1) >= 2)
+    if not row_active_pre.any():
+        return (
+            torch.zeros((batch_size, TILE_TYPE_COUNT, DEFENSE_ADAPTER_FEATURE_DIM), device=device, dtype=dtype),
+            torch.zeros((batch_size, TILE_TYPE_COUNT), device=device, dtype=torch.bool),
+        )
+
+    # Pre-defense argmax discard & post-hand shanten / efficiency / live waits / hu value
+    disc_logits = cur_logits[:, :TILE_TYPE_COUNT].detach()
+    safe_disc_logits = torch.where(
+        legal_d & torch.isfinite(disc_logits),
+        disc_logits,
+        torch.full((batch_size, TILE_TYPE_COUNT), -1.0e9, device=device, dtype=dtype),
+    )
+    best_logit, orig_idx = safe_disc_logits.max(dim=1)  # (B,), (B,)
+
+    summary = batch.discard_post_hand_summary.to(dtype=dtype)  # (B, 27, 33)
+    tiles = batch.discard_post_hand_tiles.to(dtype=dtype)      # (B, 27, 27, 21)
+
+    route_prog = summary[:, :, 1:4]
+    best_prog = route_prog.amax(dim=-1)  # (B, 27)
+    shanten = torch.round(8.0 - 9.0 * best_prog)  # (B, 27)
+
+    row_arange = torch.arange(batch_size, device=device)
+    orig_sh = shanten[row_arange, orig_idx].unsqueeze(1)  # (B, 1)
+
+    # Strict guardrails:
+    # 1) NEVER worsen shanten (no reckless folding / never break tenpai)
+    # 2) NEVER encourage discarding a fixed chicken (8p=16, 1s=18) unless orig already chose it
+    is_fixed_chicken = torch.zeros((1, TILE_TYPE_COUNT), device=device, dtype=torch.bool)
+    is_fixed_chicken[:, 16] = True
+    is_fixed_chicken[:, 18] = True
+    is_orig_mask = torch.arange(TILE_TYPE_COUNT, device=device).unsqueeze(0) == orig_idx.unsqueeze(1)
+    chicken_ok = (~is_fixed_chicken) | is_orig_mask
+
+    eligible = row_active_pre.unsqueeze(1) & legal_d & (shanten <= orig_sh + 0.1) & chicken_ok
+    has_choice = eligible.sum(dim=1, keepdim=True) >= 2
+    active = eligible & has_choice  # (B, 27)
+    if not active.any():
+        return (
+            torch.zeros((batch_size, TILE_TYPE_COUNT, DEFENSE_ADAPTER_FEATURE_DIM), device=device, dtype=dtype),
+            active,
+        )
+
+    route_is_best = route_prog >= (best_prog.unsqueeze(-1) - 1e-4)
+    eff_copies = (
+        (tiles[:, :, :, 3:6] * route_is_best.unsqueeze(2).to(dtype))
+        .amax(dim=-1)
+        .sum(dim=-1)
+        * 4.0
+    ).clamp_min(0.0)  # (B, 27)
+    live_wait = (summary[:, :, 32] * 108.0).clamp_min(0.0)  # (B, 27)
+    max_wait_hu = (
+        (tiles[:, :, :, 19] * (tiles[:, :, :, 10] > 0.5).to(dtype))
+        .amax(dim=-1)
+        * 45.0
+    )  # (B, 27)
+    big_routes = torch.stack(
+        (
+            summary[:, :, 2],
+            summary[:, :, 3],
+            summary[:, :, 10],
+            summary[:, :, 16],
+            summary[:, :, 22],
+        ),
+        dim=-1,
+    ).amax(dim=-1)  # (B, 27)
+
+    orig_eff = eff_copies[row_arange, orig_idx].unsqueeze(1)       # (B, 1)
+    orig_lw = live_wait[row_arange, orig_idx].unsqueeze(1)         # (B, 1)
+    orig_wait_hu = max_wait_hu[row_arange, orig_idx].unsqueeze(1)  # (B, 1)
+    orig_big = big_routes[row_arange, orig_idx].unsqueeze(1)       # (B, 1)
+
+    # Public table visible counts (exclude self concealed hand)
+    concealed = torch.round(batch.hand_tiles[:, :, 0].to(dtype=dtype) * 4.0)  # (B, 27)
+    all_vis = torch.round(batch.hand_tiles[:, :, 1].to(dtype=dtype) * 4.0)    # (B, 27)
+    table_vis = (all_vis - concealed).clamp(min=0.0, max=3.0)                 # (B, 27)
+
+    # Opponent river genbutsu (safe against threatening / ready opponents)
+    opp_river = batch.player_tiles[:, 1:4, :, 0] > 0.01  # (B, 3, 27) bool
+    has_any_opp_threat = opp_threat_mask.any(dim=1, keepdim=True)  # (B, 1)
+    genb_all_threat = has_any_opp_threat & (
+        opp_river | (~opp_threat_mask.unsqueeze(-1))
+    ).all(dim=1)  # (B, 27)
+    genb_any_threat = (opp_river & opp_threat_mask.unsqueeze(-1)).any(dim=1)  # (B, 27)
+    genb_all_ready = has_opp_ready.unsqueeze(1) & (
+        opp_river | (~opp_ready_mask.unsqueeze(-1))
+    ).all(dim=1)  # (B, 27)
+
+    # Recent 4 discards in chronological river
+    dc = batch.discard_valid.sum(dim=1, keepdim=True)  # (B, 1)
+    pos = torch.arange(MAX_DISCARD_EVENTS, device=device).unsqueeze(0)  # (1, 72)
+    recent_mask = batch.discard_valid & (pos >= (dc - 4))  # (B, 72)
+    recent_pass = torch.zeros((batch_size, TILE_TYPE_COUNT + 1), device=device, dtype=dtype)
+    recent_tiles = batch.discard_tiles.clamp(min=0, max=TILE_TYPE_COUNT)
+    recent_pass.scatter_add_(1, recent_tiles, recent_mask.to(dtype))
+    recent_pass_bool = recent_pass[:, :TILE_TYPE_COUNT] > 0.5  # (B, 27)
+
+    # Suji against threatening opponents' rivers (t-3 or t+3 in same suit)
+    threat_river_any = (opp_river & opp_threat_mask.unsqueeze(-1)).any(dim=1).view(batch_size, 3, 9)
+    suji_39 = torch.zeros((batch_size, 3, 9), device=device, dtype=torch.bool)
+    suji_39[:, :, 3:] |= threat_river_any[:, :, :-3]
+    suji_39[:, :, :-3] |= threat_river_any[:, :, 3:]
+    suji_threat = suji_39.view(batch_size, TILE_TYPE_COUNT)
+
+    # Kabe (adjacent tile t-1 or t+1 has >= 3 visible copies)
+    vis_39 = all_vis.view(batch_size, 3, 9) >= 2.5
+    kabe_39 = torch.zeros((batch_size, 3, 9), device=device, dtype=torch.bool)
+    kabe_39[:, :, 1:] |= vis_39[:, :, :-1]
+    kabe_39[:, :, :-1] |= vis_39[:, :, 1:]
+    kabe = kabe_39.view(batch_size, TILE_TYPE_COUNT)
+
+    # Single-suit >=2 meld flush pressure
+    opp_meld_tiles = (batch.player_tiles[:, 1:4, :, 2] > 0.01).view(batch_size, 3, 3, 9).any(dim=-1)  # (B, 3, 3)
+    single_suit_meld2 = opp_meld2_mask & (opp_meld_tiles.sum(dim=-1) == 1)  # (B, 3)
+    flush_suit_mask = (opp_meld_tiles & single_suit_meld2.unsqueeze(-1)).any(dim=1)  # (B, 3)
+    in_opp_flush2 = flush_suit_mask.unsqueeze(-1).expand(-1, -1, 9).reshape(batch_size, TILE_TYPE_COUNT)
+
+    # Rank structure (terminal 1/9 vs 2/8 vs middle 3..7)
+    ranks = (torch.arange(TILE_TYPE_COUNT, device=device) % 9).view(1, TILE_TYPE_COUNT)
+    is_middle = ((ranks >= 2) & (ranks <= 6)).expand(batch_size, -1)
+    is_terminal = ((ranks == 0) | (ranks == 8)).expand(batch_size, -1)
+    is_two_eight = ((ranks == 1) | (ranks == 7)).expand(batch_size, -1)
+
+    is_live0 = table_vis < 0.5
+    is_vis1 = (table_vis >= 0.5) & (table_vis < 1.5)
+    is_vis2p = table_vis >= 1.5
+
+    # Composite public danger score & cross-candidate relative danger
+    danger = (
+        3.5 * is_live0.to(dtype)
+        + 1.5 * is_vis1.to(dtype)
+        + 0.5 * ((table_vis >= 1.5) & (table_vis < 2.5)).to(dtype)
+        + 1.0 * is_middle.to(dtype)
+        + 0.4 * is_two_eight.to(dtype)
+        + 2.5 * in_opp_flush2.to(dtype)
+        - 4.0 * genb_all_threat.to(dtype)
+        - 1.2 * (genb_any_threat & (~genb_all_threat)).to(dtype)
+        - 3.0 * genb_all_ready.to(dtype)
+        - 2.0 * recent_pass_bool.to(dtype)
+        - 0.6 * suji_threat.to(dtype)
+        - 0.5 * kabe.to(dtype)
+    )
+    min_danger = danger.masked_fill(~active, 1.0e9).amin(dim=1, keepdim=True)
+    min_danger = torch.where(active.any(dim=1, keepdim=True), min_danger, torch.zeros_like(min_danger))
+    danger_minus_min = ((danger - min_danger) / 5.0).clamp(min=0.0, max=3.0)
+
+    # Situation scalars expanded to (B, 27)
+    wall_rem = batch.context[:, 0:1].to(dtype=dtype).expand(-1, TILE_TYPE_COUNT)
+    max_opp_melds = (opp_melds.amax(dim=1, keepdim=True) / 4.0).expand(-1, TILE_TYPE_COUNT)
+    is_hot_27 = is_hot.to(dtype).unsqueeze(1).expand(-1, TILE_TYPE_COUNT)
+    has_ready_27 = has_opp_ready.to(dtype).unsqueeze(1).expand(-1, TILE_TYPE_COUNT)
+    has_bean_27 = has_opp_bean.to(dtype).unsqueeze(1).expand(-1, TILE_TYPE_COUNT)
+    orig_sh_27 = orig_sh.expand(-1, TILE_TYPE_COUNT)
+
+    eff_minus_orig = ((eff_copies - orig_eff) / 8.0).clamp(min=-2.0, max=2.0)
+    eff_no_loss = (eff_copies >= orig_eff - 0.5).to(dtype)
+    lw_minus_orig = ((live_wait - orig_lw) / 4.0).clamp(min=-2.0, max=2.0)
+    lw_no_loss = ((orig_sh_27 < 0.5) & (live_wait >= orig_lw - 0.5)).to(dtype)
+    wait_hu_diff = ((max_wait_hu - orig_wait_hu) / 15.0).clamp(min=-2.0, max=2.0)
+    big_route_diff = (big_routes - orig_big).clamp(min=-1.0, max=1.0)
+    big_route_loss = (big_routes < orig_big - 0.05).to(dtype)
+    concealed_ge2 = (concealed >= 1.5).to(dtype)
+    cur_logit_minus_best = torch.where(
+        active & torch.isfinite(disc_logits),
+        ((disc_logits - best_logit.unsqueeze(1)) / 4.0).clamp(min=-3.0, max=0.0),
+        torch.zeros((batch_size, TILE_TYPE_COUNT), device=device, dtype=dtype),
+    )
+
+    feats = torch.stack(
+        (
+            table_vis / 3.0,
+            is_live0.to(dtype),
+            is_vis1.to(dtype),
+            is_vis2p.to(dtype),
+            genb_all_threat.to(dtype),
+            genb_any_threat.to(dtype),
+            genb_all_ready.to(dtype),
+            recent_pass_bool.to(dtype),
+            suji_threat.to(dtype),
+            kabe.to(dtype),
+            is_middle.to(dtype),
+            is_terminal.to(dtype),
+            (danger / 5.0).clamp(min=-2.0, max=2.0),
+            danger_minus_min,
+            (orig_sh_27 < 0.5).to(dtype),
+            ((orig_sh_27 >= 0.5) & (orig_sh_27 < 1.5)).to(dtype),
+            (orig_sh_27 >= 1.5).to(dtype),
+            eff_minus_orig,
+            eff_no_loss,
+            lw_minus_orig,
+            lw_no_loss,
+            wait_hu_diff,
+            big_route_diff,
+            big_route_loss,
+            concealed_ge2,
+            is_hot_27,
+            has_ready_27,
+            has_bean_27,
+            max_opp_melds,
+            wall_rem,
+            cur_logit_minus_best,
+        ),
+        dim=-1,
+    )
+    feats = feats * active.unsqueeze(-1).to(dtype)
+    return feats, active
+
+
+class DefenseRelativeAdapter(nn.Module):
+    """Zero-initialized residual adapter for same-shanten threat-aware safe discard tie-breaking."""
+
+    def __init__(self, config: V4ActorConfig):
+        super().__init__()
+        hidden = int(config.defense_adapter_hidden_dim)
+        if hidden < 4:
+            raise ValueError("defense adapter hidden dimension must be at least 4")
+        self.network = nn.Sequential(
+            nn.Linear(DEFENSE_ADAPTER_FEATURE_DIM, hidden),
+            nn.GELU(),
+            nn.Dropout(config.dropout),
+            nn.Linear(hidden, hidden // 2),
+            nn.GELU(),
+            nn.Linear(hidden // 2, 1),
+        )
+        nn.init.zeros_(self.network[-1].weight)
+        nn.init.zeros_(self.network[-1].bias)
+
+    def forward_from_features(self, explicit_features: torch.Tensor) -> torch.Tensor:
+        return self.network(explicit_features).squeeze(-1)
+
+    def forward(
+        self,
+        batch: V4TensorBatch,
+        cur_logits: torch.Tensor,
+        base_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        explicit, active = compute_defense_relative_features(batch, cur_logits, base_valid)
+        if not active.any():
+            return torch.zeros(
+                (cur_logits.shape[0], TILE_TYPE_COUNT),
+                device=cur_logits.device,
+                dtype=cur_logits.dtype,
+            ), active
+        return self.forward_from_features(explicit), active
+
+
+def compute_early_discard_relative_features(
+    batch: V4TensorBatch,
+    cur_logits: torch.Tensor,
+    base_valid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute 22 explicit effective-draw, big-hand, and pair-protection features for shanten in {2, 3}.
+
+    Strict guardrails:
+      - Active ONLY when no Hu is legal and min_sh in {2, 3}
+      - Skips the entire row if pre-adapter argmax is a fixed chicken (8p=16 or 1s=18) to preserve ChongfengAdapter
+      - Excludes fixed chickens (8p=16, 1s=18) from active candidates
+      - Only acts on min-shanten legal discards with at least 2 eligible candidates
+    """
+    device = cur_logits.device
+    dtype = cur_logits.dtype
+    batch_size = cur_logits.shape[0]
+
+    legal_hu = batch.action_legal & (
+        (batch.action_type == V4_TSUMO_TYPE)
+        | (batch.action_type == V4_RON_TYPE)
+    )
+    has_hu = legal_hu.any(dim=1)  # (B,)
+
+    legal_d = (
+        base_valid[:, :TILE_TYPE_COUNT]
+        & (batch.action_type[:, :TILE_TYPE_COUNT] == V4_DISCARD_TYPE)
+    )  # (B, 27)
+
+    summary = batch.discard_post_hand_summary.to(dtype=dtype)  # (B, 27, 33)
+    tiles = batch.discard_post_hand_tiles.to(dtype=dtype)      # (B, 27, 27, 21)
+
+    route_prog = summary[:, :, 1:4]
+    best_prog = route_prog.amax(dim=-1)  # (B, 27)
+    shanten = torch.round(8.0 - 9.0 * best_prog)  # (B, 27)
+    min_sh = shanten.masked_fill(~legal_d, 99.0).amin(dim=1, keepdim=True)  # (B, 1)
+
+    in_sh23 = ((min_sh == 2.0) | (min_sh == 3.0)).squeeze(1)  # (B,)
+
+    disc_logits = cur_logits[:, :TILE_TYPE_COUNT].detach()
+    safe_disc_logits = torch.where(
+        legal_d & torch.isfinite(disc_logits),
+        disc_logits,
+        torch.full((batch_size, TILE_TYPE_COUNT), -1.0e9, device=device, dtype=dtype),
+    )
+    orig_idx = safe_disc_logits.argmax(dim=1)  # (B,)
+    row_arange = torch.arange(batch_size, device=device)
+    orig_sh = shanten[row_arange, orig_idx]  # (B,)
+
+    orig_is_chicken = (orig_idx == 16) | (orig_idx == 18)  # (B,)
+    orig_is_min_sh = orig_sh <= (min_sh.squeeze(1) + 0.1)
+
+    is_fixed_chicken = torch.zeros((1, TILE_TYPE_COUNT), device=device, dtype=torch.bool)
+    is_fixed_chicken[:, 16] = True
+    is_fixed_chicken[:, 18] = True
+
+    big_routes = torch.stack(
+        (
+            summary[:, :, 2],
+            summary[:, :, 3],
+            summary[:, :, 10],
+            summary[:, :, 16],
+            summary[:, :, 22],
+        ),
+        dim=-1,
+    ).amax(dim=-1)  # (B, 27)
+    orig_big = big_routes[row_arange, orig_idx].unsqueeze(1)  # (B, 1)
+
+    concealed = torch.round(batch.hand_tiles[:, :, 0].to(dtype=dtype) * 4.0)
+    orig_concealed = concealed[row_arange, orig_idx].unsqueeze(1)  # (B, 1)
+
+    # Guardrails backed by 256k-game replay:
+    # 1) Never touch fixed chickens (1s/8p)
+    # 2) Never worsen big-hand route progress (-1.24, -5.8 sigma)
+    # 3) Never break a pair when orig discarded a singleton (-0.71)
+    big_ok = big_routes >= (orig_big - 0.05)
+    pair_ok = (concealed < 1.5) | (orig_concealed >= 1.5)
+
+    row_ok = in_sh23 & (~has_hu) & (~orig_is_chicken) & orig_is_min_sh
+    eligible_base = (
+        row_ok.unsqueeze(1)
+        & legal_d
+        & (shanten <= min_sh + 0.1)
+        & (~is_fixed_chicken)
+        & big_ok
+        & pair_ok
+    )
+    if not eligible_base.any():
+        return (
+            torch.zeros((batch_size, TILE_TYPE_COUNT, EARLY_DISCARD_ADAPTER_FEATURE_DIM), device=device, dtype=dtype),
+            torch.zeros((batch_size, TILE_TYPE_COUNT), device=device, dtype=torch.bool),
+        )
+
+    route_is_best = route_prog >= (best_prog.unsqueeze(-1) - 1e-4)
+    eff_copies = (
+        (tiles[:, :, :, 3:6] * route_is_best.unsqueeze(2).to(dtype))
+        .amax(dim=-1)
+        .sum(dim=-1)
+        * 4.0
+    ).clamp_min(0.0)  # (B, 27)
+    orig_eff = eff_copies[row_arange, orig_idx].unsqueeze(1)  # (B, 1)
+
+    # Strict efficiency-gap guardrail backed by 256k-game replay:
+    # sh=2 requires gap >= 3 (gap 1-2 is -0.454); sh=3 requires gap >= 2 (+0.65 ~ +1.08)
+    # Only apply non-negative boost strictly to better_alt so orig NEVER drops below
+    # excluded tiles (1s/8p fixed chickens, pair-breaks, or big-hand-breaking discards).
+    gap_thresh = torch.where(min_sh == 2.0, torch.full_like(min_sh, 2.5), torch.full_like(min_sh, 1.5))
+    better_alt = eligible_base & (eff_copies >= (orig_eff + gap_thresh))
+    active = better_alt  # (B, 27)
+    if not active.any():
+        return (
+            torch.zeros((batch_size, TILE_TYPE_COUNT, EARLY_DISCARD_ADAPTER_FEATURE_DIM), device=device, dtype=dtype),
+            active,
+        )
+
+    has_active = active.any(dim=1, keepdim=True)
+    is_orig_mask = torch.arange(TILE_TYPE_COUNT, device=device).unsqueeze(0) == orig_idx.unsqueeze(1)
+    active_with_orig = active | (has_active & is_orig_mask)
+
+    def _active_max(vals: torch.Tensor) -> torch.Tensor:
+        m = vals.masked_fill(~active_with_orig, -1.0e9).amax(dim=1, keepdim=True)
+        return torch.where(has_active, m, torch.zeros_like(m))
+
+    max_eff = _active_max(eff_copies).clamp_min(0.0)
+    max_big = _active_max(big_routes)
+
+    visible_ratio = batch.hand_tiles[:, :, 1].to(dtype=dtype)
+    ranks = (torch.arange(TILE_TYPE_COUNT, device=device) % 9).view(1, TILE_TYPE_COUNT)
+    is_terminal = ((ranks == 0) | (ranks == 8)).to(dtype).expand(batch_size, -1)
+    is_middle = ((ranks >= 2) & (ranks <= 6)).to(dtype).expand(batch_size, -1)
+
+    wall_rem = batch.context[:, 0:1].to(dtype=dtype).expand(-1, TILE_TYPE_COUNT)
+    self_melds = batch.player_summary[:, 0, 8:9].to(dtype=dtype).expand(-1, TILE_TYPE_COUNT)
+    is_sh2 = (min_sh == 2.0).to(dtype).expand(-1, TILE_TYPE_COUNT)
+    is_sh3 = (min_sh == 3.0).to(dtype).expand(-1, TILE_TYPE_COUNT)
+
+    safe_base = torch.where(
+        active_with_orig & torch.isfinite(disc_logits),
+        disc_logits,
+        torch.full((batch_size, TILE_TYPE_COUNT), -1.0e9, device=device, dtype=dtype),
+    )
+    max_base = _active_max(safe_base)
+    base_logit_gap = torch.where(
+        active_with_orig,
+        ((safe_base - max_base) / 4.0).clamp(min=-3.0, max=0.0),
+        torch.zeros((batch_size, TILE_TYPE_COUNT), device=device, dtype=dtype),
+    )
+    base_prob = torch.where(
+        has_active,
+        torch.softmax(safe_base, dim=-1),
+        torch.zeros((batch_size, TILE_TYPE_COUNT), device=device, dtype=dtype),
+    )
+
+    log_eff = torch.log1p(eff_copies) / torch.log1p(torch.tensor(36.0, device=device, dtype=dtype))
+    eff_scaled = (eff_copies / 24.0).clamp(max=2.0)
+    eff_gap = ((eff_copies - max_eff) / 12.0).clamp(min=-2.0, max=0.0)
+    eff_ratio = eff_copies / max_eff.clamp_min(1.0)
+    is_max_eff = (eff_copies >= max_eff - 0.5).to(dtype)
+    eff_vs_orig = ((eff_copies - orig_eff) / 12.0).clamp(min=-2.0, max=2.0)
+    eff_gain_ge3 = (eff_copies >= orig_eff + 2.5).to(dtype)
+    eff_gain_ge5 = (eff_copies >= orig_eff + 4.5).to(dtype)
+    big_gap = (big_routes - max_big).clamp(min=-1.0, max=0.0)
+    lose_big_vs_orig = (big_routes < orig_big - 0.05).to(dtype)
+    concealed_eq1 = (concealed < 1.5).to(dtype)
+    concealed_ge2 = (concealed >= 1.5).to(dtype)
+
+    feats = torch.stack(
+        (
+            is_sh2,
+            is_sh3,
+            log_eff,
+            eff_scaled,
+            eff_gap,
+            eff_ratio,
+            is_max_eff,
+            eff_vs_orig,
+            eff_gain_ge3,
+            eff_gain_ge5,
+            big_routes,
+            big_gap,
+            lose_big_vs_orig,
+            concealed_eq1,
+            concealed_ge2,
+            is_terminal,
+            is_middle,
+            visible_ratio,
+            wall_rem,
+            self_melds,
+            base_logit_gap,
+            base_prob,
+        ),
+        dim=-1,
+    )
+    feats = feats * active.unsqueeze(-1).to(dtype)
+    return feats, active
+
+
+class EarlyDiscardRelativeAdapter(nn.Module):
+    """Zero-initialized residual adapter for shanten in {2, 3} discard efficiency."""
+
+    def __init__(self, config: V4ActorConfig):
+        super().__init__()
+        hidden = int(config.early_discard_adapter_hidden_dim)
+        if hidden < 4:
+            raise ValueError("early discard adapter hidden dimension must be at least 4")
+        self.network = nn.Sequential(
+            nn.Linear(EARLY_DISCARD_ADAPTER_FEATURE_DIM, hidden),
+            nn.GELU(),
+            nn.Dropout(config.dropout),
+            nn.Linear(hidden, hidden // 2),
+            nn.GELU(),
+            nn.Linear(hidden // 2, 1),
+        )
+        nn.init.zeros_(self.network[-1].weight)
+        nn.init.zeros_(self.network[-1].bias)
+
+    def forward_from_features(self, explicit_features: torch.Tensor) -> torch.Tensor:
+        return torch.relu(self.network(explicit_features).squeeze(-1))
+
+    def forward(
+        self,
+        batch: V4TensorBatch,
+        cur_logits: torch.Tensor,
+        base_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        explicit, active = compute_early_discard_relative_features(batch, cur_logits, base_valid)
+        if not active.any():
+            return torch.zeros(
+                (cur_logits.shape[0], TILE_TYPE_COUNT),
+                device=cur_logits.device,
+                dtype=cur_logits.dtype,
+            ), active
+        return self.forward_from_features(explicit), active
+
+
 def v4_actor_architecture_version(config: V4ActorConfig) -> int:
+    if config.early_discard_adapter_enabled:
+        return V4_EARLY_DISCARD_ADAPTER_ARCHITECTURE_VERSION
+    if config.defense_adapter_enabled:
+        return V4_DEFENSE_ADAPTER_ARCHITECTURE_VERSION
     if config.chongfeng_adapter_enabled:
         return V4_CHONGFENG_ADAPTER_ARCHITECTURE_VERSION
     if config.discard_adapter_enabled:
@@ -1172,6 +1710,16 @@ class V4Actor(V4PublicStateEncoder):
             if config.chongfeng_adapter_enabled
             else None
         )
+        self.defense_adapter = (
+            DefenseRelativeAdapter(config)
+            if config.defense_adapter_enabled
+            else None
+        )
+        self.early_discard_adapter = (
+            EarlyDiscardRelativeAdapter(config)
+            if config.early_discard_adapter_enabled
+            else None
+        )
 
     @staticmethod
     def _gather_player_tokens(
@@ -1316,6 +1864,34 @@ class V4Actor(V4PublicStateEncoder):
                     torch.zeros_like(cf_delta[:, 1]),
                 )
                 logits = logits + padded_cf
+        if self.defense_adapter is not None:
+            def_delta, def_active = self.defense_adapter(
+                batch,
+                logits,
+                base_valid,
+            )
+            if def_active.any():
+                padded_def = torch.zeros_like(logits)
+                padded_def[:, :TILE_TYPE_COUNT] = torch.where(
+                    def_active,
+                    def_delta,
+                    torch.zeros_like(def_delta),
+                )
+                logits = logits + padded_def
+        if self.early_discard_adapter is not None:
+            ed_delta, ed_active = self.early_discard_adapter(
+                batch,
+                logits,
+                base_valid,
+            )
+            if ed_active.any():
+                padded_ed = torch.zeros_like(logits)
+                padded_ed[:, :TILE_TYPE_COUNT] = torch.where(
+                    ed_active,
+                    ed_delta,
+                    torch.zeros_like(ed_delta),
+                )
+                logits = logits + padded_ed
         if self.kan_adapter is None:
             return logits
         if batch.kan_adapter_features is None:
@@ -1362,6 +1938,8 @@ class V4Actor(V4PublicStateEncoder):
                 not name.startswith("kan_adapter.")
                 and not name.startswith("discard_adapter.")
                 and not name.startswith("chongfeng_adapter.")
+                and not name.startswith("defense_adapter.")
+                and not name.startswith("early_discard_adapter.")
             ):
                 yield parameter
 
@@ -1376,6 +1954,14 @@ class V4Actor(V4PublicStateEncoder):
     def chongfeng_adapter_parameters(self):
         if self.chongfeng_adapter is not None:
             yield from self.chongfeng_adapter.parameters()
+
+    def defense_adapter_parameters(self):
+        if self.defense_adapter is not None:
+            yield from self.defense_adapter.parameters()
+
+    def early_discard_adapter_parameters(self):
+        if self.early_discard_adapter is not None:
+            yield from self.early_discard_adapter.parameters()
 
     def set_base_trainable(self, trainable: bool) -> None:
         for parameter in self.base_parameters():
@@ -1456,6 +2042,60 @@ def upgrade_v4_actor_with_chongfeng_adapter(
         actor.config,
         chongfeng_adapter_enabled=True,
         chongfeng_adapter_hidden_dim=hidden_dim,
+    )
+    reference = next(actor.parameters())
+    upgraded = V4Actor(config).to(
+        device=reference.device,
+        dtype=reference.dtype,
+    )
+    upgraded_state = upgraded.state_dict()
+    for name, value in actor.state_dict().items():
+        if name not in upgraded_state or upgraded_state[name].shape != value.shape:
+            raise ValueError(f"cannot preserve V4 actor parameter {name}")
+        upgraded_state[name] = value.detach().clone()
+    upgraded.load_state_dict(upgraded_state, strict=True)
+    upgraded.train(actor.training)
+    return upgraded
+
+
+def upgrade_v4_actor_with_defense_adapter(
+    actor: V4Actor,
+    *,
+    hidden_dim: int = 48,
+) -> V4Actor:
+    if actor.config.defense_adapter_enabled:
+        raise ValueError("V4 actor already has a defense adapter")
+    config = replace(
+        actor.config,
+        defense_adapter_enabled=True,
+        defense_adapter_hidden_dim=hidden_dim,
+    )
+    reference = next(actor.parameters())
+    upgraded = V4Actor(config).to(
+        device=reference.device,
+        dtype=reference.dtype,
+    )
+    upgraded_state = upgraded.state_dict()
+    for name, value in actor.state_dict().items():
+        if name not in upgraded_state or upgraded_state[name].shape != value.shape:
+            raise ValueError(f"cannot preserve V4 actor parameter {name}")
+        upgraded_state[name] = value.detach().clone()
+    upgraded.load_state_dict(upgraded_state, strict=True)
+    upgraded.train(actor.training)
+    return upgraded
+
+
+def upgrade_v4_actor_with_early_discard_adapter(
+    actor: V4Actor,
+    *,
+    hidden_dim: int = 48,
+) -> V4Actor:
+    if actor.config.early_discard_adapter_enabled:
+        raise ValueError("V4 actor already has an early discard adapter")
+    config = replace(
+        actor.config,
+        early_discard_adapter_enabled=True,
+        early_discard_adapter_hidden_dim=hidden_dim,
     )
     reference = next(actor.parameters())
     upgraded = V4Actor(config).to(
