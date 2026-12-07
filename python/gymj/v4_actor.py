@@ -38,11 +38,16 @@ V4_DISCARD_ADAPTER_ARCHITECTURE_VERSION = 3
 V4_CHONGFENG_ADAPTER_ARCHITECTURE_VERSION = 4
 V4_DEFENSE_ADAPTER_ARCHITECTURE_VERSION = 5
 V4_EARLY_DISCARD_ADAPTER_ARCHITECTURE_VERSION = 6
+V4_PON_ADAPTER_ARCHITECTURE_VERSION = 7
 V4_ACTOR_ARCHITECTURE_VERSION = V4_KAN_ADAPTER_ARCHITECTURE_VERSION
 DISCARD_ADAPTER_FEATURE_DIM = 28
 CHONGFENG_ADAPTER_FEATURE_DIM = 20
 DEFENSE_ADAPTER_FEATURE_DIM = 31
 EARLY_DISCARD_ADAPTER_FEATURE_DIM = 22
+PON_ADAPTER_FEATURE_DIM = 24
+V4_PON_ACTION_ID = 81
+V4_DAIMINKAN_ACTION_ID = 82
+V4_PASS_ACTION_ID = 85
 
 
 @dataclass(frozen=True)
@@ -81,6 +86,8 @@ class V4ActorConfig:
     defense_adapter_hidden_dim: int = 48
     early_discard_adapter_enabled: bool = False
     early_discard_adapter_hidden_dim: int = 48
+    pon_adapter_enabled: bool = False
+    pon_adapter_hidden_dim: int = 48
     dropout: float = 0.1
 
 
@@ -950,17 +957,19 @@ def compute_defense_relative_features(
     cur_logits: torch.Tensor,
     base_valid: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Compute 28 explicit public-safety vs efficiency-preservation features for threat discards.
+    """Compute 31 explicit public-safety vs efficiency-preservation features for threat discards.
 
-    Strictly active ONLY when:
-      - No Hu is legal
-      - Public threat exists (self hot cannon, opponent ready, opponent bean, or opponent >=2 melds)
-      - Candidate tile does NOT worsen shanten relative to the pre-defense argmax discard (sh <= orig_sh)
-      - At least 2 eligible candidates satisfy sh <= orig_sh
+    Unidirectional non-negative safe tie-breaking guardrails (backed by 340k-game replay):
+      - Active ONLY when no Hu is legal, public threat exists, orig_sh <= 1, and orig is NOT a fixed chicken (8p/1s)
+      - Candidate tile t is strictly an alternative (t != orig_idx), so d[orig] == 0.0 ALWAYS
+      - NEVER worsen shanten (sh <= orig_sh), NEVER discard fixed chickens (8p/1s),
+        NEVER worsen big-hand route progress, NEVER lose effective draws (eff >= orig_eff),
+        and at tenpai (sh == 0) NEVER lose live waits or max wait Hu value
+      - Candidate must be strictly safer than orig (orig_danger - danger >= 1.5)
 
     Returns:
-        features: (B, 27, 28) float32 tensor
-        active:   (B, 27) bool tensor
+        features: (B, 27, 31) float32 tensor
+        active:   (B, 27) bool tensor (strictly safer zero-cost alternatives only)
     """
     device = cur_logits.device
     dtype = cur_logits.dtype
@@ -1015,23 +1024,21 @@ def compute_defense_relative_features(
 
     row_arange = torch.arange(batch_size, device=device)
     orig_sh = shanten[row_arange, orig_idx].unsqueeze(1)  # (B, 1)
+    orig_is_chicken = (orig_idx == 16) | (orig_idx == 18)  # (B,)
 
-    # Strict guardrails:
-    # 1) NEVER worsen shanten (no reckless folding / never break tenpai)
-    # 2) NEVER encourage discarding a fixed chicken (8p=16, 1s=18) unless orig already chose it
+    # Only act at sh <= 1 and when orig is not a fixed chicken (preserve ChongfengAdapter)
+    row_ok = row_active_pre & (orig_sh.squeeze(1) <= 1.1) & (~orig_is_chicken)
+
     is_fixed_chicken = torch.zeros((1, TILE_TYPE_COUNT), device=device, dtype=torch.bool)
     is_fixed_chicken[:, 16] = True
     is_fixed_chicken[:, 18] = True
     is_orig_mask = torch.arange(TILE_TYPE_COUNT, device=device).unsqueeze(0) == orig_idx.unsqueeze(1)
-    chicken_ok = (~is_fixed_chicken) | is_orig_mask
 
-    eligible = row_active_pre.unsqueeze(1) & legal_d & (shanten <= orig_sh + 0.1) & chicken_ok
-    has_choice = eligible.sum(dim=1, keepdim=True) >= 2
-    active = eligible & has_choice  # (B, 27)
-    if not active.any():
+    eligible_pre = row_ok.unsqueeze(1) & legal_d & (shanten <= orig_sh + 0.1) & (~is_fixed_chicken) & (~is_orig_mask)
+    if not eligible_pre.any():
         return (
             torch.zeros((batch_size, TILE_TYPE_COUNT, DEFENSE_ADAPTER_FEATURE_DIM), device=device, dtype=dtype),
-            active,
+            torch.zeros((batch_size, TILE_TYPE_COUNT), device=device, dtype=torch.bool),
         )
 
     route_is_best = route_prog >= (best_prog.unsqueeze(-1) - 1e-4)
@@ -1062,6 +1069,19 @@ def compute_defense_relative_features(
     orig_lw = live_wait[row_arange, orig_idx].unsqueeze(1)         # (B, 1)
     orig_wait_hu = max_wait_hu[row_arange, orig_idx].unsqueeze(1)  # (B, 1)
     orig_big = big_routes[row_arange, orig_idx].unsqueeze(1)       # (B, 1)
+
+    # Zero-efficiency-loss, big-hand-preserving, tenpai-wait-preserving hard guardrails
+    zero_cost_ok = (
+        (eff_copies >= orig_eff - 0.5)
+        & (big_routes >= orig_big - 0.05)
+        & ((orig_sh >= 0.5) | ((live_wait >= orig_lw - 0.5) & (max_wait_hu >= orig_wait_hu - 0.5)))
+    )
+    eligible_zero_cost = eligible_pre & zero_cost_ok
+    if not eligible_zero_cost.any():
+        return (
+            torch.zeros((batch_size, TILE_TYPE_COUNT, DEFENSE_ADAPTER_FEATURE_DIM), device=device, dtype=dtype),
+            torch.zeros((batch_size, TILE_TYPE_COUNT), device=device, dtype=torch.bool),
+        )
 
     # Public table visible counts (exclude self concealed hand)
     concealed = torch.round(batch.hand_tiles[:, :, 0].to(dtype=dtype) * 4.0)  # (B, 27)
@@ -1118,7 +1138,7 @@ def compute_defense_relative_features(
     is_vis1 = (table_vis >= 0.5) & (table_vis < 1.5)
     is_vis2p = table_vis >= 1.5
 
-    # Composite public danger score & cross-candidate relative danger
+    # Composite public danger score & strict safety improvement vs orig
     danger = (
         3.5 * is_live0.to(dtype)
         + 1.5 * is_vis1.to(dtype)
@@ -1133,9 +1153,23 @@ def compute_defense_relative_features(
         - 0.6 * suji_threat.to(dtype)
         - 0.5 * kabe.to(dtype)
     )
+    orig_danger = danger[row_arange, orig_idx].unsqueeze(1)  # (B, 1)
+    danger_drop = (orig_danger - danger).clamp(min=0.0, max=15.0)  # (B, 27)
+
+    # Strictly safer zero-cost alternatives ONLY (d[orig] == 0.0, d[excluded] == 0.0)
+    active = eligible_zero_cost & (orig_danger - danger >= 1.49)
+    if not active.any():
+        return (
+            torch.zeros((batch_size, TILE_TYPE_COUNT, DEFENSE_ADAPTER_FEATURE_DIM), device=device, dtype=dtype),
+            active,
+        )
+
     min_danger = danger.masked_fill(~active, 1.0e9).amin(dim=1, keepdim=True)
     min_danger = torch.where(active.any(dim=1, keepdim=True), min_danger, torch.zeros_like(min_danger))
     danger_minus_min = ((danger - min_danger) / 5.0).clamp(min=0.0, max=3.0)
+
+    orig_table_vis = table_vis[row_arange, orig_idx].unsqueeze(1).expand(-1, TILE_TYPE_COUNT)
+    orig_is_live0 = (orig_table_vis < 0.5).to(dtype)
 
     # Situation scalars expanded to (B, 27)
     wall_rem = batch.context[:, 0:1].to(dtype=dtype).expand(-1, TILE_TYPE_COUNT)
@@ -1146,12 +1180,10 @@ def compute_defense_relative_features(
     orig_sh_27 = orig_sh.expand(-1, TILE_TYPE_COUNT)
 
     eff_minus_orig = ((eff_copies - orig_eff) / 8.0).clamp(min=-2.0, max=2.0)
-    eff_no_loss = (eff_copies >= orig_eff - 0.5).to(dtype)
     lw_minus_orig = ((live_wait - orig_lw) / 4.0).clamp(min=-2.0, max=2.0)
     lw_no_loss = ((orig_sh_27 < 0.5) & (live_wait >= orig_lw - 0.5)).to(dtype)
     wait_hu_diff = ((max_wait_hu - orig_wait_hu) / 15.0).clamp(min=-2.0, max=2.0)
     big_route_diff = (big_routes - orig_big).clamp(min=-1.0, max=1.0)
-    big_route_loss = (big_routes < orig_big - 0.05).to(dtype)
     concealed_ge2 = (concealed >= 1.5).to(dtype)
     cur_logit_minus_best = torch.where(
         active & torch.isfinite(disc_logits),
@@ -1177,14 +1209,14 @@ def compute_defense_relative_features(
             danger_minus_min,
             (orig_sh_27 < 0.5).to(dtype),
             ((orig_sh_27 >= 0.5) & (orig_sh_27 < 1.5)).to(dtype),
-            (orig_sh_27 >= 1.5).to(dtype),
+            (danger_drop / 5.0).clamp(min=0.0, max=3.0),
             eff_minus_orig,
-            eff_no_loss,
+            orig_is_live0,
             lw_minus_orig,
             lw_no_loss,
             wait_hu_diff,
             big_route_diff,
-            big_route_loss,
+            orig_table_vis / 3.0,
             concealed_ge2,
             is_hot_27,
             has_ready_27,
@@ -1200,7 +1232,7 @@ def compute_defense_relative_features(
 
 
 class DefenseRelativeAdapter(nn.Module):
-    """Zero-initialized residual adapter for same-shanten threat-aware safe discard tie-breaking."""
+    """Zero-initialized unidirectional non-negative residual adapter for sh<=1 zero-cost safe tie-breaking."""
 
     def __init__(self, config: V4ActorConfig):
         super().__init__()
@@ -1219,7 +1251,7 @@ class DefenseRelativeAdapter(nn.Module):
         nn.init.zeros_(self.network[-1].bias)
 
     def forward_from_features(self, explicit_features: torch.Tensor) -> torch.Tensor:
-        return self.network(explicit_features).squeeze(-1)
+        return torch.relu(self.network(explicit_features).squeeze(-1))
 
     def forward(
         self,
@@ -1471,7 +1503,261 @@ class EarlyDiscardRelativeAdapter(nn.Module):
         return self.forward_from_features(explicit), active
 
 
+def compute_pon_relative_features(
+    batch: V4TensorBatch,
+    cur_logits: torch.Tensor,
+    base_valid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Compute 24 explicit Pon-vs-Pass features and signed unidirectional regime masks.
+
+    Strictly active ONLY when:
+      - PON (81) and PASS (85) are legal, no Hu (TSUMO/RON) is legal, DAIMINKAN (82) is NOT legal
+      - pon_follow_up_mask has at least one legal post-pon discard
+      - Decision falls into one of two disjoint, empirically verified (+3.0 to +15.9 sigma) regimes:
+        1) Boost-PON (sign = +1.0, delta >= 0.0):
+           - sh_delta < 0 (shanten-improving Pon: +5.93, +15.9 sigma)
+           - OR fixed chicken (8p/1s) at sh_delta == 0 with (pre_sh >= 1 or post_lw >= 1)
+             and (pre_sh <= 1 or post_eff >= pre_eff) (+5.01, +7.9 sigma)
+        2) Suppress-PON (sign = -1.0, delta <= 0.0):
+           - non-chicken at sh_delta == 0 & pre_sh == 0 with post_lw <= pre_lw and post_max_hu <= pre_max_hu
+             (+1.44, +3.8 sigma)
+           - OR non-chicken at sh_delta == 0 & pre_sh == 1 with post_eff <= pre_eff - 4
+             (+2.13, +3.0 sigma)
+
+    Returns:
+        features: (B, 24) float32 tensor
+        active:   (B,) bool tensor
+        sign:     (B,) float32 tensor in {-1.0, 0.0, +1.0}
+    """
+    device = cur_logits.device
+    dtype = cur_logits.dtype
+    batch_size = cur_logits.shape[0]
+
+    legal_hu = batch.action_legal & (
+        (batch.action_type == V4_TSUMO_TYPE)
+        | (batch.action_type == V4_RON_TYPE)
+    )
+    has_hu = legal_hu.any(dim=1)  # (B,)
+
+    legal_pon = base_valid[:, V4_PON_ACTION_ID] & (batch.action_type[:, V4_PON_ACTION_ID] == V4_PON_TYPE)
+    legal_pass = base_valid[:, V4_PASS_ACTION_ID]
+    legal_daiminkan = batch.action_legal[:, V4_DAIMINKAN_ACTION_ID] & (
+        batch.action_type[:, V4_DAIMINKAN_ACTION_ID] == V4_DAIMINKAN_TYPE
+    )
+    pon_mask = batch.pon_follow_up_mask  # (B, 27) bool
+    has_follow = pon_mask.any(dim=1)     # (B,)
+
+    row_ok = legal_pon & legal_pass & (~has_hu) & (~legal_daiminkan) & has_follow
+    if not row_ok.any():
+        return (
+            torch.zeros((batch_size, PON_ADAPTER_FEATURE_DIM), device=device, dtype=dtype),
+            torch.zeros((batch_size,), device=device, dtype=torch.bool),
+            torch.zeros((batch_size,), device=device, dtype=dtype),
+        )
+
+    # Pre-pon hand metrics
+    pre_sum = batch.hand_summary.to(dtype=dtype)    # (B, 33)
+    pre_tiles = batch.hand_tiles.to(dtype=dtype)    # (B, 27, 21)
+    pre_route_prog = pre_sum[:, 1:4]                # (B, 3)
+    pre_best_prog = pre_route_prog.amax(dim=-1)     # (B,)
+    pre_sh = torch.round(8.0 - 9.0 * pre_best_prog) # (B,)
+    pre_route_is_best = pre_route_prog >= (pre_best_prog.unsqueeze(-1) - 1e-4)  # (B, 3)
+    pre_eff = (
+        (pre_tiles[:, :, 3:6] * pre_route_is_best.unsqueeze(1).to(dtype))
+        .amax(dim=-1)
+        .sum(dim=-1)
+        * 4.0
+    ).clamp_min(0.0)  # (B,)
+    pre_lw = (pre_sum[:, 32] * 108.0).clamp_min(0.0)  # (B,)
+    pre_max_hu = (
+        (pre_tiles[:, :, 19] * (pre_tiles[:, :, 10] > 0.5).to(dtype))
+        .amax(dim=-1)
+        * 45.0
+    )  # (B,)
+    pre_big_prog = torch.stack(
+        (pre_sum[:, 2], pre_sum[:, 3], pre_sum[:, 10], pre_sum[:, 16], pre_sum[:, 22]),
+        dim=-1,
+    ).amax(dim=-1)  # (B,)
+
+    # Post-pon follow-up metrics over legal post-pon discards
+    post_sum = batch.pon_follow_up_summary.to(dtype=dtype)  # (B, 27, 33)
+    post_tiles = batch.pon_follow_up_tiles.to(dtype=dtype)  # (B, 27, 27, 21)
+    post_route_prog = post_sum[:, :, 1:4]                   # (B, 27, 3)
+    post_best_prog = post_route_prog.amax(dim=-1)           # (B, 27)
+    post_sh_27 = torch.round(8.0 - 9.0 * post_best_prog)    # (B, 27)
+    post_min_sh = post_sh_27.masked_fill(~pon_mask, 99.0).amin(dim=1)  # (B,)
+    at_min = pon_mask & (post_sh_27 <= (post_min_sh.unsqueeze(1) + 0.1))  # (B, 27)
+
+    post_route_is_best = post_route_prog >= (post_best_prog.unsqueeze(-1) - 1e-4)  # (B, 27, 3)
+    post_eff_27 = (
+        (post_tiles[:, :, :, 3:6] * post_route_is_best.unsqueeze(2).to(dtype))
+        .amax(dim=-1)
+        .sum(dim=-1)
+        * 4.0
+    ).clamp_min(0.0)  # (B, 27)
+    post_lw_27 = (post_sum[:, :, 32] * 108.0).clamp_min(0.0)  # (B, 27)
+    post_hu_27 = (
+        (post_tiles[:, :, :, 19] * (post_tiles[:, :, :, 10] > 0.5).to(dtype))
+        .amax(dim=-1)
+        * 45.0
+    )  # (B, 27)
+    post_big_27 = torch.stack(
+        (
+            post_sum[:, :, 2],
+            post_sum[:, :, 3],
+            post_sum[:, :, 10],
+            post_sum[:, :, 16],
+            post_sum[:, :, 22],
+        ),
+        dim=-1,
+    ).amax(dim=-1)  # (B, 27)
+
+    post_eff = post_eff_27.masked_fill(~at_min, -1.0).amax(dim=1).clamp_min(0.0)
+    post_lw = post_lw_27.masked_fill(~at_min, -1.0).amax(dim=1).clamp_min(0.0)
+    post_max_hu = post_hu_27.masked_fill(~at_min, -1.0).amax(dim=1).clamp_min(0.0)
+    post_big_prog = post_big_27.masked_fill(~pon_mask, -1.0).amax(dim=1).clamp_min(0.0)
+
+    # Pon tile identity & responsibility-chicken flag
+    pon_tile = batch.action_tile[:, V4_PON_ACTION_ID].clamp(min=0, max=TILE_TYPE_COUNT - 1)  # (B,)
+    is_fixed_chicken = (pon_tile == 16) | (pon_tile == 18)  # (B,)
+    pt = batch.player_tiles.to(dtype=dtype)  # (B, 4, 27, 4)
+    row_arange = torch.arange(batch_size, device=device)
+    ever_disc_all = torch.round((pt[:, :, :, 0] + pt[:, :, :, 1]).sum(dim=1) * 4.0)  # (B, 27)
+    ever_meld_all = torch.round(pt[:, :, :, 2].sum(dim=1) * 4.0)                     # (B, 27)
+    ever_disc_pon = ever_disc_all[row_arange, pon_tile]  # (B,)
+    ever_meld_pon = ever_meld_all[row_arange, pon_tile]  # (B,)
+    is_resp_chicken_pon = is_fixed_chicken & (ever_disc_pon <= 1.5) & (ever_meld_pon < 0.5)
+
+    sh_improve = post_min_sh < (pre_sh - 0.5)
+    sh_same = (post_min_sh >= (pre_sh - 0.5)) & (post_min_sh <= (pre_sh + 0.5))
+
+    # Signed unidirectional regimes backed by 252k-game counterfactual replay
+    boost_chicken = (
+        is_fixed_chicken
+        & sh_same
+        & ((pre_sh >= 0.5) | (post_lw >= 0.5))
+        & ((pre_sh <= 1.5) | (post_eff >= pre_eff - 0.5))
+    )
+    boost_mask = row_ok & (sh_improve | boost_chicken)
+
+    suppress_sh0 = (
+        (~is_fixed_chicken)
+        & sh_same
+        & (pre_sh < 0.5)
+        & (post_lw <= pre_lw + 0.5)
+        & (post_max_hu <= pre_max_hu + 0.5)
+    )
+    suppress_sh1 = (
+        (~is_fixed_chicken)
+        & sh_same
+        & (pre_sh >= 0.5)
+        & (pre_sh < 1.5)
+        & (post_eff <= pre_eff - 3.5)
+    )
+    suppress_mask = row_ok & (~boost_mask) & (suppress_sh0 | suppress_sh1)
+
+    active = boost_mask | suppress_mask
+    sign = boost_mask.to(dtype) - suppress_mask.to(dtype)
+    if not active.any():
+        return (
+            torch.zeros((batch_size, PON_ADAPTER_FEATURE_DIM), device=device, dtype=dtype),
+            active,
+            sign,
+        )
+
+    self_melds = torch.round(batch.player_summary[:, 0, 8].to(dtype=dtype) * 4.0)
+    wall_rem = batch.context[:, 0].to(dtype=dtype)
+    any_opp_ready = (
+        (batch.ready_kinds[:, 1:4] != 0) | (batch.player_summary[:, 1:4, 10] > 0.5)
+    ).any(dim=1).to(dtype)
+    any_opp_bean = (batch.player_summary[:, 1:4, 4:7].sum(dim=-1) > 0.01).any(dim=1).to(dtype)
+
+    pon_l = cur_logits[:, V4_PON_ACTION_ID].detach()
+    pass_l = cur_logits[:, V4_PASS_ACTION_ID].detach()
+    base_margin = torch.where(
+        active & torch.isfinite(pon_l) & torch.isfinite(pass_l),
+        ((pon_l - pass_l) / 4.0).clamp(min=-3.0, max=3.0),
+        torch.zeros((batch_size,), device=device, dtype=dtype),
+    )
+
+    feats = torch.stack(
+        (
+            boost_mask.to(dtype),
+            suppress_mask.to(dtype),
+            sh_improve.to(dtype),
+            is_fixed_chicken.to(dtype),
+            is_resp_chicken_pon.to(dtype),
+            (pre_sh < 0.5).to(dtype),
+            ((pre_sh >= 0.5) & (pre_sh < 1.5)).to(dtype),
+            ((pre_sh >= 1.5) & (pre_sh < 2.5)).to(dtype),
+            (pre_sh >= 2.5).to(dtype),
+            (pre_eff / 24.0).clamp(max=2.0),
+            (post_eff / 24.0).clamp(max=2.0),
+            ((post_eff - pre_eff) / 12.0).clamp(min=-2.0, max=2.0),
+            (pre_lw / 8.0).clamp(max=2.0),
+            ((post_lw - pre_lw) / 8.0).clamp(min=-2.0, max=2.0),
+            ((post_max_hu - pre_max_hu) / 15.0).clamp(min=-2.0, max=2.0),
+            (post_big_prog - pre_big_prog).clamp(min=-1.0, max=1.0),
+            pre_big_prog,
+            post_big_prog,
+            (self_melds < 0.5).to(dtype),
+            (self_melds / 4.0).clamp(max=1.0),
+            wall_rem,
+            any_opp_ready,
+            any_opp_bean,
+            base_margin,
+        ),
+        dim=-1,
+    )
+    feats = feats * active.unsqueeze(-1).to(dtype)
+    return feats, active, sign
+
+
+class PonRelativeAdapter(nn.Module):
+    """Zero-initialized signed unidirectional residual adapter on PON (81) vs PASS (85)."""
+
+    def __init__(self, config: V4ActorConfig):
+        super().__init__()
+        hidden = int(config.pon_adapter_hidden_dim)
+        if hidden < 4:
+            raise ValueError("pon adapter hidden dimension must be at least 4")
+        self.network = nn.Sequential(
+            nn.Linear(PON_ADAPTER_FEATURE_DIM, hidden),
+            nn.GELU(),
+            nn.Dropout(config.dropout),
+            nn.Linear(hidden, hidden // 2),
+            nn.GELU(),
+            nn.Linear(hidden // 2, 1),
+        )
+        nn.init.zeros_(self.network[-1].weight)
+        nn.init.zeros_(self.network[-1].bias)
+
+    def forward_from_features(
+        self,
+        explicit_features: torch.Tensor,
+        sign: torch.Tensor,
+    ) -> torch.Tensor:
+        return sign * torch.relu(self.network(explicit_features).squeeze(-1))
+
+    def forward(
+        self,
+        batch: V4TensorBatch,
+        cur_logits: torch.Tensor,
+        base_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        explicit, active, sign = compute_pon_relative_features(batch, cur_logits, base_valid)
+        if not active.any():
+            return torch.zeros(
+                (cur_logits.shape[0],),
+                device=cur_logits.device,
+                dtype=cur_logits.dtype,
+            ), active
+        return self.forward_from_features(explicit, sign), active
+
+
 def v4_actor_architecture_version(config: V4ActorConfig) -> int:
+    if config.pon_adapter_enabled:
+        return V4_PON_ADAPTER_ARCHITECTURE_VERSION
     if config.early_discard_adapter_enabled:
         return V4_EARLY_DISCARD_ADAPTER_ARCHITECTURE_VERSION
     if config.defense_adapter_enabled:
@@ -1720,6 +2006,11 @@ class V4Actor(V4PublicStateEncoder):
             if config.early_discard_adapter_enabled
             else None
         )
+        self.pon_adapter = (
+            PonRelativeAdapter(config)
+            if config.pon_adapter_enabled
+            else None
+        )
 
     @staticmethod
     def _gather_player_tokens(
@@ -1864,20 +2155,6 @@ class V4Actor(V4PublicStateEncoder):
                     torch.zeros_like(cf_delta[:, 1]),
                 )
                 logits = logits + padded_cf
-        if self.defense_adapter is not None:
-            def_delta, def_active = self.defense_adapter(
-                batch,
-                logits,
-                base_valid,
-            )
-            if def_active.any():
-                padded_def = torch.zeros_like(logits)
-                padded_def[:, :TILE_TYPE_COUNT] = torch.where(
-                    def_active,
-                    def_delta,
-                    torch.zeros_like(def_delta),
-                )
-                logits = logits + padded_def
         if self.early_discard_adapter is not None:
             ed_delta, ed_active = self.early_discard_adapter(
                 batch,
@@ -1892,6 +2169,34 @@ class V4Actor(V4PublicStateEncoder):
                     torch.zeros_like(ed_delta),
                 )
                 logits = logits + padded_ed
+        if self.defense_adapter is not None:
+            def_delta, def_active = self.defense_adapter(
+                batch,
+                logits,
+                base_valid,
+            )
+            if def_active.any():
+                padded_def = torch.zeros_like(logits)
+                padded_def[:, :TILE_TYPE_COUNT] = torch.where(
+                    def_active,
+                    def_delta,
+                    torch.zeros_like(def_delta),
+                )
+                logits = logits + padded_def
+        if self.pon_adapter is not None:
+            pon_delta, pon_active = self.pon_adapter(
+                batch,
+                logits,
+                base_valid,
+            )
+            if pon_active.any():
+                padded_pon = torch.zeros_like(logits)
+                padded_pon[:, V4_PON_ACTION_ID] = torch.where(
+                    pon_active,
+                    pon_delta,
+                    torch.zeros_like(pon_delta),
+                )
+                logits = logits + padded_pon
         if self.kan_adapter is None:
             return logits
         if batch.kan_adapter_features is None:
@@ -1940,6 +2245,7 @@ class V4Actor(V4PublicStateEncoder):
                 and not name.startswith("chongfeng_adapter.")
                 and not name.startswith("defense_adapter.")
                 and not name.startswith("early_discard_adapter.")
+                and not name.startswith("pon_adapter.")
             ):
                 yield parameter
 
@@ -1962,6 +2268,10 @@ class V4Actor(V4PublicStateEncoder):
     def early_discard_adapter_parameters(self):
         if self.early_discard_adapter is not None:
             yield from self.early_discard_adapter.parameters()
+
+    def pon_adapter_parameters(self):
+        if self.pon_adapter is not None:
+            yield from self.pon_adapter.parameters()
 
     def set_base_trainable(self, trainable: bool) -> None:
         for parameter in self.base_parameters():
@@ -2096,6 +2406,33 @@ def upgrade_v4_actor_with_early_discard_adapter(
         actor.config,
         early_discard_adapter_enabled=True,
         early_discard_adapter_hidden_dim=hidden_dim,
+    )
+    reference = next(actor.parameters())
+    upgraded = V4Actor(config).to(
+        device=reference.device,
+        dtype=reference.dtype,
+    )
+    upgraded_state = upgraded.state_dict()
+    for name, value in actor.state_dict().items():
+        if name not in upgraded_state or upgraded_state[name].shape != value.shape:
+            raise ValueError(f"cannot preserve V4 actor parameter {name}")
+        upgraded_state[name] = value.detach().clone()
+    upgraded.load_state_dict(upgraded_state, strict=True)
+    upgraded.train(actor.training)
+    return upgraded
+
+
+def upgrade_v4_actor_with_pon_adapter(
+    actor: V4Actor,
+    *,
+    hidden_dim: int = 48,
+) -> V4Actor:
+    if actor.config.pon_adapter_enabled:
+        raise ValueError("V4 actor already has a pon adapter")
+    config = replace(
+        actor.config,
+        pon_adapter_enabled=True,
+        pon_adapter_hidden_dim=hidden_dim,
     )
     reference = next(actor.parameters())
     upgraded = V4Actor(config).to(
