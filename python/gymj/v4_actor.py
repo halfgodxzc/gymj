@@ -2,6 +2,7 @@ from dataclasses import dataclass, replace
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 
 from ._gymj import ACTION_SPACE_SIZE, MAX_DISCARD_EVENTS, TILE_TYPE_COUNT
 from .kan_adapter import KAN_ADAPTER_FEATURE_DIM
@@ -39,12 +40,16 @@ V4_CHONGFENG_ADAPTER_ARCHITECTURE_VERSION = 4
 V4_DEFENSE_ADAPTER_ARCHITECTURE_VERSION = 5
 V4_EARLY_DISCARD_ADAPTER_ARCHITECTURE_VERSION = 6
 V4_PON_ADAPTER_ARCHITECTURE_VERSION = 7
+V4_WAIT_DEFENSE_ADAPTER_ARCHITECTURE_VERSION = 8
 V4_ACTOR_ARCHITECTURE_VERSION = V4_KAN_ADAPTER_ARCHITECTURE_VERSION
 DISCARD_ADAPTER_FEATURE_DIM = 28
 CHONGFENG_ADAPTER_FEATURE_DIM = 20
 DEFENSE_ADAPTER_FEATURE_DIM = 31
 EARLY_DISCARD_ADAPTER_FEATURE_DIM = 22
 PON_ADAPTER_FEATURE_DIM = 24
+WAIT_DEFENSE_TILE_DIM = 20
+WAIT_DEFENSE_CTX_DIM = 21
+WAIT_DEFENSE_MAX_OPP_SEQ = 20
 V4_PON_ACTION_ID = 81
 V4_DAIMINKAN_ACTION_ID = 82
 V4_PASS_ACTION_ID = 85
@@ -88,6 +93,10 @@ class V4ActorConfig:
     early_discard_adapter_hidden_dim: int = 48
     pon_adapter_enabled: bool = False
     pon_adapter_hidden_dim: int = 48
+    wait_defense_adapter_enabled: bool = False
+    wait_defense_hidden_dim: int = 64
+    wait_defense_p_min: float = 0.05
+    wait_defense_lam_ron: float = 18.0
     dropout: float = 0.1
 
 
@@ -1755,7 +1764,349 @@ class PonRelativeAdapter(nn.Module):
         return self.forward_from_features(explicit, sign), active
 
 
+class OpponentWaitPredictor(nn.Module):
+    """Lightweight weight-shared per-opponent legal-Ron wait predictor (Suit-Conv1D + River GRU)."""
+
+    def __init__(
+        self,
+        tile_dim: int = WAIT_DEFENSE_TILE_DIM,
+        ctx_dim: int = WAIT_DEFENSE_CTX_DIM,
+        hidden: int = 64,
+    ):
+        super().__init__()
+        self.hidden = int(hidden)
+        self.tile_emb = nn.Embedding(TILE_TYPE_COUNT + 1, 16, padding_idx=TILE_TYPE_COUNT)
+        self.seq_gru = nn.GRU(input_size=16 + 3, hidden_size=self.hidden, num_layers=1, batch_first=True)
+        self.conv_in = nn.Conv1d(tile_dim, self.hidden, kernel_size=3, padding=1)
+        self.conv_b1 = nn.Sequential(
+            nn.GELU(),
+            nn.Conv1d(self.hidden, self.hidden, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv1d(self.hidden, self.hidden, kernel_size=3, padding=1),
+        )
+        self.conv_b2 = nn.Sequential(
+            nn.GELU(),
+            nn.Conv1d(self.hidden, self.hidden, kernel_size=3, padding=1),
+            nn.GELU(),
+            nn.Conv1d(self.hidden, self.hidden, kernel_size=3, padding=1),
+        )
+        self.ctx_mlp = nn.Sequential(
+            nn.Linear(ctx_dim, self.hidden),
+            nn.LayerNorm(self.hidden),
+            nn.GELU(),
+            nn.Linear(self.hidden, self.hidden),
+            nn.GELU(),
+        )
+        self.opp_fuse = nn.Sequential(
+            nn.Linear(self.hidden * 3, self.hidden),
+            nn.LayerNorm(self.hidden),
+            nn.GELU(),
+        )
+        self.head_has_ron = nn.Linear(self.hidden, 1)
+        self.head_has_tenpai = nn.Linear(self.hidden, 1)
+        self.tile_head = nn.Sequential(
+            nn.Linear(self.hidden * 2, self.hidden),
+            nn.GELU(),
+            nn.Linear(self.hidden, 2),
+        )
+
+    def forward(self, tile_feats, seq_tiles, seq_turn, seq_called, seq_valid, ctx_feats):
+        n = tile_feats.shape[0]
+        emb = self.tile_emb(seq_tiles)
+        seq_in = torch.cat(
+            (emb, seq_turn.unsqueeze(-1), seq_called.unsqueeze(-1), seq_valid.unsqueeze(-1)),
+            dim=-1,
+        )
+        _, h_seq = self.seq_gru(seq_in)
+        h_seq = h_seq.squeeze(0)
+
+        x = tile_feats.view(n * 3, 9, -1).transpose(1, 2)
+        h = self.conv_in(x)
+        h = h + self.conv_b1(h)
+        h = h + self.conv_b2(h)
+        h_tiles = F.gelu(h).transpose(1, 2).reshape(n, TILE_TYPE_COUNT, self.hidden)
+        h_pool = h_tiles.mean(dim=1)
+
+        h_ctx = self.ctx_mlp(ctx_feats)
+        h_opp = self.opp_fuse(torch.cat((h_seq, h_pool, h_ctx), dim=-1))
+
+        logit_has_ron = self.head_has_ron(h_opp).squeeze(-1)
+        logit_has_tenpai = self.head_has_tenpai(h_opp).squeeze(-1)
+        tile_cat = torch.cat((h_tiles, h_opp.unsqueeze(1).expand(-1, TILE_TYPE_COUNT, -1)), dim=-1)
+        t_out = self.tile_head(tile_cat)
+        return logit_has_ron, logit_has_tenpai, t_out[:, :, 0], t_out[:, :, 1]
+
+
+def _extract_opp_wait_inputs_from_v4_batch(
+    batch: V4TensorBatch,
+    sub_idx: torch.Tensor,
+    device: torch.device,
+):
+    """Exact 1:1 mapping from V4TensorBatch[sub_idx] to OpponentWaitPredictor inputs."""
+    bsz = int(sub_idx.shape[0])
+    wall_rem = batch.context[sub_idx, 0].to(dtype=torch.float32)
+    is_hot = (batch.hot_discard_player[sub_idx] == 0).to(dtype=torch.float32)
+    self_hand = torch.round(batch.hand_tiles[sub_idx, :, 0].to(dtype=torch.float32) * 4.0)
+    all_vis = torch.round(batch.hand_tiles[sub_idx, :, 1].to(dtype=torch.float32) * 4.0)
+    dtiles = batch.discard_tiles[sub_idx].to(dtype=torch.long)
+    dplayers = batch.discard_players[sub_idx].to(dtype=torch.long)
+    dcalled = batch.discard_called[sub_idx].to(dtype=torch.float32)
+    dlen = batch.discard_valid[sub_idx].sum(dim=1).to(dtype=torch.long)
+    opp_river = torch.round(batch.player_tiles[sub_idx, 1:4, :, 0].to(dtype=torch.float32) * 4.0)
+    opp_called = torch.round(batch.player_tiles[sub_idx, 1:4, :, 1].to(dtype=torch.float32) * 4.0)
+    opp_meld = torch.round(batch.player_tiles[sub_idx, 1:4, :, 2].to(dtype=torch.float32) * 4.0)
+    opp_sum = batch.player_summary[sub_idx, 1:4, :].to(dtype=torch.float32)
+    opp_ready = batch.ready_kinds[sub_idx, 1:4].to(dtype=torch.long)
+
+    pos72 = torch.arange(MAX_DISCARD_EVENTS, device=device).unsqueeze(0)
+    valid72 = pos72 < dlen.unsqueeze(1)
+    rec4_m = valid72 & (pos72 >= (dlen.unsqueeze(1) - 4))
+    rec4_cnt = torch.zeros((bsz, TILE_TYPE_COUNT + 1), device=device, dtype=torch.float32)
+    rec4_cnt.scatter_add_(1, dtiles.clamp(max=TILE_TYPE_COUNT), rec4_m.float())
+    global_rec4 = (rec4_cnt[:, :TILE_TYPE_COUNT] > 0.5).float()
+
+    turn_frac = (pos72.float() + 1.0) / float(MAX_DISCARD_EVENTS)
+    seq_tiles = torch.full((bsz, 3, WAIT_DEFENSE_MAX_OPP_SEQ), TILE_TYPE_COUNT, device=device, dtype=torch.long)
+    seq_turn = torch.zeros((bsz, 3, WAIT_DEFENSE_MAX_OPP_SEQ), device=device, dtype=torch.float32)
+    seq_called = torch.zeros((bsz, 3, WAIT_DEFENSE_MAX_OPP_SEQ), device=device, dtype=torch.float32)
+    seq_valid = torch.zeros((bsz, 3, WAIT_DEFENSE_MAX_OPP_SEQ), device=device, dtype=torch.float32)
+    opp_last_turn = torch.zeros((bsz, 3, TILE_TYPE_COUNT), device=device, dtype=torch.float32)
+    opp_first_turn = torch.ones((bsz, 3, TILE_TYPE_COUNT), device=device, dtype=torch.float32)
+
+    for r in range(3):
+        rel_id = r + 1
+        m_r = valid72 & (dplayers == rel_id)
+        key = torch.where(m_r, pos72 + 100, pos72)
+        order = torch.argsort(key, dim=1)
+        tail_idx = order[:, -WAIT_DEFENSE_MAX_OPP_SEQ:]
+        tail_m = torch.gather(m_r, 1, tail_idx)
+        tail_t = torch.gather(dtiles, 1, tail_idx)
+        tail_c = torch.gather(dcalled, 1, tail_idx)
+        tail_tf = torch.gather(turn_frac.expand(bsz, -1), 1, tail_idx)
+
+        seq_tiles[:, r] = torch.where(tail_m, tail_t, torch.full_like(tail_t, TILE_TYPE_COUNT))
+        seq_turn[:, r] = torch.where(tail_m, tail_tf, torch.zeros_like(tail_tf))
+        seq_called[:, r] = torch.where(tail_m, tail_c, torch.zeros_like(tail_c))
+        seq_valid[:, r] = tail_m.float()
+
+        t_clamped = dtiles.clamp(max=TILE_TYPE_COUNT)
+        lt = torch.zeros((bsz, TILE_TYPE_COUNT + 1), device=device, dtype=torch.float32)
+        lt.scatter_reduce_(
+            1,
+            t_clamped,
+            torch.where(m_r, turn_frac.expand(bsz, -1), torch.zeros((bsz, MAX_DISCARD_EVENTS), device=device)),
+            reduce="amax",
+            include_self=True,
+        )
+        opp_last_turn[:, r] = lt[:, :TILE_TYPE_COUNT]
+
+        ft = torch.ones((bsz, TILE_TYPE_COUNT + 1), device=device, dtype=torch.float32)
+        ft.scatter_reduce_(
+            1,
+            t_clamped,
+            torch.where(m_r, turn_frac.expand(bsz, -1), torch.ones((bsz, MAX_DISCARD_EVENTS), device=device)),
+            reduce="amin",
+            include_self=True,
+        )
+        opp_first_turn[:, r] = torch.where(
+            opp_river[:, r] > 0.5,
+            ft[:, :TILE_TYPE_COUNT],
+            torch.zeros((bsz, TILE_TYPE_COUNT), device=device),
+        )
+
+    all_vis_3 = all_vis.unsqueeze(1).expand(-1, 3, -1)
+    self_hand_3 = self_hand.unsqueeze(1).expand(-1, 3, -1)
+    table_vis_3 = (all_vis_3 - self_hand_3).clamp(min=0.0, max=4.0)
+    grec4_3 = global_rec4.unsqueeze(1).expand(-1, 3, -1)
+
+    meld_suit = opp_meld.view(bsz, 3, 3, 9).sum(dim=-1)
+    meld_suit_ratio = (meld_suit / meld_suit.sum(dim=-1, keepdim=True).clamp_min(1.0)).repeat_interleave(9, dim=-1)
+    river_suit = opp_river.view(bsz, 3, 3, 9).sum(dim=-1)
+    river_suit_ratio = (river_suit / river_suit.sum(dim=-1, keepdim=True).clamp_min(1.0)).repeat_interleave(9, dim=-1)
+
+    or_39 = (opp_river > 0.5).view(bsz, 3, 3, 9)
+    suji_39 = torch.zeros_like(or_39)
+    suji_39[:, :, :, 3:] |= or_39[:, :, :, :-3]
+    suji_39[:, :, :, :-3] |= or_39[:, :, :, 3:]
+    opp_suji = suji_39.view(bsz, 3, TILE_TYPE_COUNT).float()
+
+    vis_39 = (all_vis_3 >= 2.5).view(bsz, 3, 3, 9)
+    kabe_39 = torch.zeros_like(vis_39)
+    kabe_39[:, :, :, 1:] |= vis_39[:, :, :, :-1]
+    kabe_39[:, :, :, :-1] |= vis_39[:, :, :, 1:]
+    kabe = kabe_39.view(bsz, 3, TILE_TYPE_COUNT).float()
+
+    ranks = (torch.arange(TILE_TYPE_COUNT, device=device) % 9).view(1, 1, TILE_TYPE_COUNT).expand(bsz, 3, -1)
+    is_term = ((ranks == 0) | (ranks == 8)).float()
+    is_28 = ((ranks == 1) | (ranks == 7)).float()
+    is_cf = torch.zeros((1, 1, TILE_TYPE_COUNT), device=device, dtype=torch.float32)
+    is_cf[:, :, 16] = 1.0
+    is_cf[:, :, 18] = 1.0
+    is_cf = is_cf.expand(bsz, 3, -1)
+
+    tile_feats = torch.stack(
+        (
+            opp_river / 4.0,
+            (opp_river > 0.5).float(),
+            opp_called / 4.0,
+            opp_meld / 4.0,
+            (opp_meld > 0.5).float(),
+            meld_suit_ratio,
+            river_suit_ratio,
+            all_vis_3 / 4.0,
+            (all_vis_3 >= 3.5).float(),
+            table_vis_3 / 4.0,
+            (table_vis_3 < 0.5).float(),
+            self_hand_3 / 4.0,
+            grec4_3,
+            opp_last_turn,
+            opp_first_turn,
+            opp_suji,
+            kabe,
+            is_term,
+            is_28,
+            is_cf,
+        ),
+        dim=-1,
+    )
+
+    ready_oh = F.one_hot(opp_ready.clamp(min=0, max=2), num_classes=3).float()
+    has_bean = (opp_sum[:, :, 4:7].sum(dim=-1, keepdim=True) > 0.01).float()
+    has_ready = ((opp_ready != 0) | (opp_sum[:, :, 10] > 0.5)).unsqueeze(-1).float()
+    is_hot_3 = is_hot.view(bsz, 1, 1).expand(-1, 3, 1)
+    has_passport = ((has_bean > 0.5) | (has_ready > 0.5) | (is_hot_3 > 0.5)).float()
+    wall_3 = wall_rem.view(bsz, 1, 1).expand(-1, 3, 1)
+    ctx_feats = torch.cat((opp_sum, ready_oh, wall_3, is_hot_3, has_passport), dim=-1)
+
+    return (
+        tile_feats.reshape(bsz * 3, TILE_TYPE_COUNT, WAIT_DEFENSE_TILE_DIM),
+        seq_tiles.reshape(bsz * 3, WAIT_DEFENSE_MAX_OPP_SEQ),
+        seq_turn.reshape(bsz * 3, WAIT_DEFENSE_MAX_OPP_SEQ),
+        seq_called.reshape(bsz * 3, WAIT_DEFENSE_MAX_OPP_SEQ),
+        seq_valid.reshape(bsz * 3, WAIT_DEFENSE_MAX_OPP_SEQ),
+        ctx_feats.reshape(bsz * 3, WAIT_DEFENSE_CTX_DIM),
+    )
+
+
+class OpponentWaitDefenseAdapter(nn.Module):
+    """Unidirectional non-negative zero-efficiency-loss safe discard tie-breaker powered by OpponentWaitPredictor."""
+
+    def __init__(self, config: V4ActorConfig):
+        super().__init__()
+        self.p_min = float(config.wait_defense_p_min)
+        self.lam_ron = float(config.wait_defense_lam_ron)
+        self.predictor = OpponentWaitPredictor(
+            tile_dim=WAIT_DEFENSE_TILE_DIM,
+            ctx_dim=WAIT_DEFENSE_CTX_DIM,
+            hidden=int(config.wait_defense_hidden_dim),
+        )
+
+    def forward(
+        self,
+        batch: V4TensorBatch,
+        cur_logits: torch.Tensor,
+        base_valid: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        device = cur_logits.device
+        dtype = cur_logits.dtype
+        batch_size = cur_logits.shape[0]
+        zero_delta = torch.zeros((batch_size, TILE_TYPE_COUNT), device=device, dtype=dtype)
+        zero_active = torch.zeros((batch_size, TILE_TYPE_COUNT), device=device, dtype=torch.bool)
+
+        legal_hu = batch.action_legal & (
+            (batch.action_type == V4_TSUMO_TYPE)
+            | (batch.action_type == V4_RON_TYPE)
+        )
+        has_hu = legal_hu.any(dim=1)
+        legal_d = (
+            base_valid[:, :TILE_TYPE_COUNT]
+            & (batch.action_type[:, :TILE_TYPE_COUNT] == V4_DISCARD_TYPE)
+        )
+        orig_act = cur_logits.detach().argmax(dim=1)
+        orig_is_cf = (orig_act == 16) | (orig_act == 18)
+        row_cand = (orig_act < TILE_TYPE_COUNT) & (~has_hu) & (~orig_is_cf) & (legal_d.sum(dim=1) >= 2)
+        if not row_cand.any():
+            return zero_delta, zero_active
+
+        sub_idx = torch.where(row_cand)[0]
+        inputs = _extract_opp_wait_inputs_from_v4_batch(batch, sub_idx, device)
+        _, _, logit_rt, _ = self.predictor(*inputs)
+        p_opp = torch.sigmoid(logit_rt).view(-1, 3, TILE_TYPE_COUNT)
+        p_ron = 1.0 - torch.prod(1.0 - p_opp, dim=1)  # (K, 27)
+
+        k_len = int(sub_idx.shape[0])
+        sub_orig = orig_act[sub_idx]
+        row_k = torch.arange(k_len, device=device)
+        p_orig = p_ron[row_k, sub_orig].unsqueeze(1)
+        high_risk = p_orig.squeeze(1) >= self.p_min
+        if not high_risk.any():
+            return zero_delta, zero_active
+
+        hr_local = torch.where(high_risk)[0]
+        hr_global = sub_idx[hr_local]
+        m_len = int(hr_global.shape[0])
+        row_m = torch.arange(m_len, device=device)
+
+        hr_orig = sub_orig[hr_local]
+        hr_p_ron = p_ron[hr_local]
+        hr_p_orig = p_orig[hr_local]
+        hr_legal_d = legal_d[hr_global]
+
+        summary = batch.discard_post_hand_summary[hr_global].to(dtype=torch.float32)
+        tiles = batch.discard_post_hand_tiles[hr_global].to(dtype=torch.float32)
+        route_prog = summary[:, :, 1:4]
+        best_prog = route_prog.amax(dim=-1)
+        shanten = torch.round(8.0 - 9.0 * best_prog)
+        orig_sh = shanten[row_m, hr_orig].unsqueeze(1)
+
+        route_is_best = route_prog >= (best_prog.unsqueeze(-1) - 1e-4)
+        eff = (
+            (tiles[:, :, :, 3:6] * route_is_best.unsqueeze(2).float())
+            .amax(dim=-1)
+            .sum(dim=-1)
+            * 4.0
+        ).clamp_min(0.0)
+        lw = (summary[:, :, 32] * 108.0).clamp_min(0.0)
+        big_r = torch.stack(
+            (summary[:, :, 2], summary[:, :, 3], summary[:, :, 10], summary[:, :, 16], summary[:, :, 22]),
+            dim=-1,
+        ).amax(dim=-1)
+
+        orig_eff = eff[row_m, hr_orig].unsqueeze(1)
+        orig_big = big_r[row_m, hr_orig].unsqueeze(1)
+
+        is_cf = torch.zeros((1, TILE_TYPE_COUNT), device=device, dtype=torch.bool)
+        is_cf[:, 16] = True
+        is_cf[:, 18] = True
+        is_orig = torch.arange(TILE_TYPE_COUNT, device=device).unsqueeze(0) == hr_orig.unsqueeze(1)
+
+        eff_loss = (orig_eff - eff).clamp_min(0.0)
+        p_drop = (hr_p_orig - hr_p_ron).clamp_min(0.0)
+
+        elig = (
+            hr_legal_d
+            & (~is_orig)
+            & (~is_cf)
+            & (shanten <= orig_sh + 0.1)
+            & (big_r >= orig_big - 0.05)
+            & (eff_loss <= 0.1)
+            & ((orig_sh >= 0.5) | (lw >= 0.5))
+            & (p_drop > 0.01)
+        )
+        if not elig.any():
+            return zero_delta, zero_active
+
+        hr_delta = torch.where(elig, torch.relu(self.lam_ron * p_drop), torch.zeros_like(p_drop)).to(dtype=dtype)
+        out_delta = zero_delta.clone()
+        out_active = zero_active.clone()
+        out_delta[hr_global] = hr_delta
+        out_active[hr_global] = elig
+        return out_delta, out_active
+
+
 def v4_actor_architecture_version(config: V4ActorConfig) -> int:
+    if config.wait_defense_adapter_enabled:
+        return V4_WAIT_DEFENSE_ADAPTER_ARCHITECTURE_VERSION
     if config.pon_adapter_enabled:
         return V4_PON_ADAPTER_ARCHITECTURE_VERSION
     if config.early_discard_adapter_enabled:
@@ -2011,6 +2362,11 @@ class V4Actor(V4PublicStateEncoder):
             if config.pon_adapter_enabled
             else None
         )
+        self.wait_defense_adapter = (
+            OpponentWaitDefenseAdapter(config)
+            if config.wait_defense_adapter_enabled
+            else None
+        )
 
     @staticmethod
     def _gather_player_tokens(
@@ -2197,6 +2553,20 @@ class V4Actor(V4PublicStateEncoder):
                     torch.zeros_like(pon_delta),
                 )
                 logits = logits + padded_pon
+        if self.wait_defense_adapter is not None:
+            wd_delta, wd_active = self.wait_defense_adapter(
+                batch,
+                logits,
+                base_valid,
+            )
+            if wd_active.any():
+                padded_wd = torch.zeros_like(logits)
+                padded_wd[:, :TILE_TYPE_COUNT] = torch.where(
+                    wd_active,
+                    wd_delta,
+                    torch.zeros_like(wd_delta),
+                )
+                logits = logits + padded_wd
         if self.kan_adapter is None:
             return logits
         if batch.kan_adapter_features is None:
@@ -2246,6 +2616,7 @@ class V4Actor(V4PublicStateEncoder):
                 and not name.startswith("defense_adapter.")
                 and not name.startswith("early_discard_adapter.")
                 and not name.startswith("pon_adapter.")
+                and not name.startswith("wait_defense_adapter.")
             ):
                 yield parameter
 
@@ -2272,6 +2643,10 @@ class V4Actor(V4PublicStateEncoder):
     def pon_adapter_parameters(self):
         if self.pon_adapter is not None:
             yield from self.pon_adapter.parameters()
+
+    def wait_defense_adapter_parameters(self):
+        if self.wait_defense_adapter is not None:
+            yield from self.wait_defense_adapter.parameters()
 
     def set_base_trainable(self, trainable: bool) -> None:
         for parameter in self.base_parameters():
@@ -2433,6 +2808,37 @@ def upgrade_v4_actor_with_pon_adapter(
         actor.config,
         pon_adapter_enabled=True,
         pon_adapter_hidden_dim=hidden_dim,
+    )
+    reference = next(actor.parameters())
+    upgraded = V4Actor(config).to(
+        device=reference.device,
+        dtype=reference.dtype,
+    )
+    upgraded_state = upgraded.state_dict()
+    for name, value in actor.state_dict().items():
+        if name not in upgraded_state or upgraded_state[name].shape != value.shape:
+            raise ValueError(f"cannot preserve V4 actor parameter {name}")
+        upgraded_state[name] = value.detach().clone()
+    upgraded.load_state_dict(upgraded_state, strict=True)
+    upgraded.train(actor.training)
+    return upgraded
+
+
+def upgrade_v4_actor_with_wait_defense_adapter(
+    actor: V4Actor,
+    *,
+    hidden_dim: int = 64,
+    p_min: float = 0.05,
+    lam_ron: float = 18.0,
+) -> V4Actor:
+    if actor.config.wait_defense_adapter_enabled:
+        raise ValueError("V4 actor already has a wait defense adapter")
+    config = replace(
+        actor.config,
+        wait_defense_adapter_enabled=True,
+        wait_defense_hidden_dim=hidden_dim,
+        wait_defense_p_min=p_min,
+        wait_defense_lam_ron=lam_ron,
     )
     reference = next(actor.parameters())
     upgraded = V4Actor(config).to(
